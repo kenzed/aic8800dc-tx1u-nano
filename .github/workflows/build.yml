@@ -60,8 +60,11 @@ jobs:
           # 掉进 menuconfig 然后 "Error opening terminal: unknown" 死掉。
           # 先拷包再 defconfig，让包自己的默认值进得了 .config。
           make defconfig
-          make package/kernel/aic8800tp/download -j1 V=s
-          make package/kernel/aic8800tp/compile -j1 V=s
+          # 外部驱动要用 mac80211 的 backport 头文件（NOSTDINC_FLAGS 里的
+          # -include backport/autoconf.h）。干净 SDK 里 staging 还没装它，
+          # PKG_BUILD_DEPENDS 在单独 make package/.../compile 时不保证顺序，先显式编。
+          make package/kernel/mac80211/compile -j"$(nproc)"
+          make package/kernel/aic8800tp/download package/kernel/aic8800tp/compile -j"$(nproc)" 
 
       - name: collect artifacts
         run: |
