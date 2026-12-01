@@ -220,8 +220,15 @@ aic_ifname() {
 }
 NEW=""
 i=0
-while [ $i -lt 150 ]; do
+while [ $i -lt 60 ]; do
   NEW=$(aic_ifname)
+  # 有人（或另一次操作）把模块卸了：继续空等 150 秒毫无意义，直接重新 insmod
+  if [ ! -d /sys/module/aic8800_fdrv ]; then
+    echo "  驱动不在（被人卸载了），重新 insmod"
+    PRE=$(ls /sys/class/net | tr '\n' ' ')
+    insmod "$AIC_DRIVER_DIR/aic_load_fw.ko" aic_fw_path="$AIC_FW_DIR" 2>&1
+    insmod "$AIC_DRIVER_DIR/aic8800_fdrv.ko" aicwf_dbg_level="$AIC_DBG" 2>&1
+  fi
   # 双保险：netifd 的 AP、或已经是网桥成员的接口，绝不能当候选改名
   if [ -n "$NEW" ]; then
     if iw dev "$NEW" info 2>/dev/null | grep -q "type AP"; then
@@ -236,7 +243,7 @@ while [ $i -lt 150 ]; do
   i=$((i+1)); sleep 1
 done
 if [ -z "$NEW" ]; then
-  echo "  150s 没建出网口 —— 芯片大概率卡死，试一次端口复位"
+  echo "  60s 没建出网口 —— 芯片大概率卡死，试一次端口复位"
   usb_port_reset
   j=0
   while [ $j -lt 90 ]; do
