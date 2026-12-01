@@ -63,6 +63,7 @@ jobs:
           # （症状：make package/kernel/mac80211/compile 不到 0.1 秒就失败，无报错）。
           if ! grep -q '^CONFIG_DRIVER_11AC_SUPPORT=y' .config; then
             cat >> .config <<EOF
+          CONFIG_PACKAGE_mac80211=y
           CONFIG_DRIVER_11N_SUPPORT=y
           CONFIG_DRIVER_11AC_SUPPORT=y
           CONFIG_DRIVER_11AX_SUPPORT=y
@@ -74,7 +75,7 @@ jobs:
           # 外部驱动要用 mac80211 的 backport 头文件（NOSTDINC_FLAGS 里的
           # -include backport/autoconf.h）。干净 SDK 里 staging 还没装它，
           # PKG_BUILD_DEPENDS 在单独 make package/.../compile 时不保证顺序，先显式编。
-          make package/kernel/mac80211/compile -j"$(nproc)"
+          make package/kernel/mac80211/compile -j1 V=s
           make package/kernel/aic8800tp/download package/kernel/aic8800tp/compile -j"$(nproc)" 
 
       - name: collect artifacts
