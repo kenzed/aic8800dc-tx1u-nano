@@ -31,6 +31,7 @@ AIC_DRIVER_DIR=/usr/lib/aic-tp; AIC_SCAN_KICK=1; AIC_FW_DIR=/lib/firmware; AIC_D
 [ -n "$AIC_SSID" ] || { echo "  ❌ \$AIC_SSID 未设置（编辑 $CONF）"; exit 1; }
 
 RUN=/var/run/aic-tp
+PRE=""
 IF="$AIC_IFNAME"
 
 # 一次只跑一个实例（hotplug 会被 MSC 态和 WiFi 态各触发一次，外加 init 兜底 = 最多 3 个）
@@ -43,7 +44,8 @@ elif ! mkdir /tmp/aic-tp.lockdir 2>/dev/null; then
   echo "  另一实例在跑，跳过（mkdir 锁）"; exit 0
 fi
 
-[ -e "/sys/class/net/$IF" ] && { echo "  $IF 已存在，无需处理"; exit 0; }
+# 注意：“已经拉起来了”不在这里提前退——先看住 phy（netifd 可能刚刚抢走），
+# 等确认过 phy 归属后再做幂等判断（见步骤 3.5）。
 
 find_dev() {
   # 必须是 *-*，不能是 ?-? ：卡插在 USB hub 后面时设备名是 1-1.2 这种三段式，
@@ -97,6 +99,7 @@ if [ ! -d /sys/module/aic8800_fdrv ]; then
       if rmmod "$m" 2>/dev/null; then echo "  卸载厂商模块 $m"; else echo "  ⚠ 卸不掉 $m"; fi
     fi
   done
+  PRE=$(ls /sys/class/net | tr '\n' ' ')   # insmod 前的 netdev 快照
   modprobe cfg80211 2>/dev/null
   # 固件目录的真正开关：aic_load_fw 导出 get_fw_path()，而 aic_fw_path 是它的
   # module_param_string。fdrv 自己的 CONFIG_AIC_FW_PATH 是编译期的、写死为
@@ -112,21 +115,103 @@ fi
 [ -d /sys/module/aic8800_fdrv ] || { echo "  ❌ 驱动没起来"; exit 1; }
 echo "  驱动 OK"
 
+# 从 netifd 手里收回本卡的 phy（开机自愈）。默认镜像里那个没有 path 的
+# wifi-device + mode=ap 的 default_radio0，会抓任何无人认领的 phy，把这块卡
+# 变成桥在 br-lan 上的开放 AP。就算改好了 /etc/config/wireless，一次硬掉电后
+# f2fs 回滚就能把它冲回去（实测过），所以不依赖配置、每次开机都跑一遗。
+aic_phy() {
+  ui=$(basename "$D")
+  for p in /sys/class/ieee80211/phy*; do
+    [ -d "$p" ] || continue
+    case "$(readlink -f "$p/device" 2>/dev/null)" in
+      */"$ui"|*/"$ui":*) basename "$p"; return 0 ;;
+    esac
+  done
+  return 0
+}
+claim_phy() {
+  ph=$(aic_phy)
+  [ -n "$ph" ] || return 0
+  # UCI 里 wifi-device 的 path，就是去掉 /sys/devices/ 前缀的 sysfs 路径
+  want=$(readlink -f "/sys/class/ieee80211/$ph/device" 2>/dev/null | sed 's|^/sys/devices/||')
+  [ -n "$want" ] || return 0
+  rd=$(uci -q show wireless 2>/dev/null | grep -F "$want" | \
+       sed -n 's/^wireless\.\([^.=]*\)\(\[[0-9]*\]\)\?\.path=.*/\1\2/p' | head -1)
+  [ -n "$rd" ] || return 0
+  dirty=0
+  for s in $(uci -q show wireless 2>/dev/null | \
+             sed -n "s/^wireless\.\([^.=]*\)\(\[[0-9]*\]\)\?\.device='\?$rd'\?\$/\1\2/p"); do
+    if [ "$(uci -q get "wireless.$s.mode" 2>/dev/null)" = "ap" ]; then
+      uci delete "wireless.$s" 2>/dev/null
+      echo "  删掉 netifd 的 AP 接口段 $s"
+      dirty=1
+    fi
+  done
+  if [ "$(uci -q get "wireless.$rd.disabled" 2>/dev/null)" != "1" ]; then
+    uci set "wireless.$rd.disabled=1"
+    echo "  radio $rd → disabled（本卡交给 aic-tp）"
+    dirty=1
+  fi
+  if [ "$dirty" = "1" ]; then
+    uci commit wireless 2>/dev/null
+    wifi reload 2>/dev/null
+    sleep 6
+    echo "  phy 已收回（netifd 不会再在本卡上建接口）"
+  fi
+}
+claim_phy
+
+# 端口复位 = 软件版拔插。芯片卡死时（probe 失败 / scan 挂过之后）**重插模块不会重建
+# netdev**，实测只有让 hub/主控重新枚举才行；暖重启不清 VBUS 也没用。而
+# authorized 0/1 会让 EHCI 真的做端口复位，芯片回到 ROM 态重新来一遍 —— 这是唯一
+# 不需要人伸手拔电源的恢复手段（实测 4 次全部恢复）。
+usb_port_reset() {
+  d="${D#/sys/bus/usb/devices/}"
+  a="/sys/bus/usb/devices/$d/authorized"
+  [ -e "$a" ] || { echo "  没有 $a，跳过端口复位"; return 1; }
+  echo "  复位 USB 端口 $d（软件拔插）"
+  rmmod aic8800_fdrv 2>/dev/null
+  rmmod aic_load_fw 2>/dev/null
+  echo 0 > "$a" 2>/dev/null
+  sleep 3
+  echo 1 > "$a" 2>/dev/null
+  sleep 8
+  PRE=$(ls /sys/class/net | tr '\n' ' ')
+  insmod "$AIC_DRIVER_DIR/aic_load_fw.ko" aic_fw_path="$AIC_FW_DIR" 2>&1
+  insmod "$AIC_DRIVER_DIR/aic8800_fdrv.ko" aicwf_dbg_level="$AIC_DBG" 2>&1
+  D=$(find_dev)
+  return 0
+}
+
+# 这颗驱动加载后的第一次 scan 会挂住（wpa 永远停在 SCANNING），所以要“踢”一次。
+# 但这个镜像里没有 timeout applet（`command -v timeout` 空），而 iw 一旦挂住就会
+# 永久占住脚本和 fd 9 的锁 —— 所以后台跑 + 自己定时 kill，且不继承 fd 9。
+kick_scan() {
+  iw dev "$1" scan >/dev/null 2>&1 9>&- &
+  p=$!
+  ( sleep "${2:-20}"; kill "$p" 2>/dev/null ) >/dev/null 2>&1 9>&- &
+}
+
 # ── 3) 等网口出现并改名 ───────────────────────────────────────────────────
 # 只认挂在本卡 USB 接口（如 1-1:1.0）下的 phy。
 # 不要用“第一个不叫 aic0 的接口”这种写法 —— probe 失败时它会把主链路改掉。
 aic_ifname() {
-  # 先按 USB 路径找到本卡的 phy（device 符号链接可能是 …/1-1 或 …/1-1:1.0），
-  # 再用 iw dev 只在该 phy 下取接口名。
-  # 别用 /sys/class/ieee80211/phyN/net —— 这内核上没有那个目录。
-  ui=$(basename "$D")
-  phyline=""
-  for p in /sys/class/ieee80211/phy*; do
-    [ -d "$p" ] || continue
-    case "$(readlink -f "$p/device" 2>/dev/null)" in
-      */"$ui"|*/"$ui":*) phyline=$(basename "$p"); break ;;
-    esac
-  done
+  # (1) 已经叫 $IF 就直接用 —— 结不结绕 nl80211。实测这颗驱动会把 `iw dev` 的
+  #     dump 搞成空输出（接口明明在，iw 什么都不返回），只靠 iw 就会误判“没建出网口”。
+  [ -e "/sys/class/net/$IF" ] && { echo "$IF"; return 0; }
+  # (2) 刚由本脚本 insmod：对比 netdev 快照，新冒出来的那个就是本卡的
+  if [ -n "$PRE" ]; then
+    for n in /sys/class/net/*; do
+      n=${n##*/}
+      case " $PRE " in *" $n "*) continue ;; esac
+      case "$n" in lo|eth*|br-*|sit0|teql*|*-ap[0-9]*) continue ;; esac
+      echo "$n"; return 0
+    done
+  fi
+  # (3) 兜底：先按 USB 路径找到本卡的 phy（device 符号链接可能是 …/1-1 或 …/1-1:1.0），
+  #     再用 iw dev 只在该 phy 下取接口名。别用 /sys/class/ieee80211/phyN/net，
+  #     这内核上没有那个目录。iw 被驱动卡住时返回空，外层循环会重试。
+  phyline=$(aic_phy)
   [ -n "$phyline" ] || return 0
   iw dev 2>/dev/null | awk -v phy="$phyline" '
     $1 ~ /^phy#/ { cur = substr($1, 5) }        # phy#2 -> 2
@@ -137,10 +222,30 @@ NEW=""
 i=0
 while [ $i -lt 150 ]; do
   NEW=$(aic_ifname)
+  # 双保险：netifd 的 AP、或已经是网桥成员的接口，绝不能当候选改名
+  if [ -n "$NEW" ]; then
+    if iw dev "$NEW" info 2>/dev/null | grep -q "type AP"; then
+      echo "  候选 $NEW 是 AP，忽略"
+      NEW=""
+    elif ip -o link show "$NEW" 2>/dev/null | grep -q 'master'; then
+      echo "  候选 $NEW 已是网桥成员，忽略"
+      NEW=""
+    fi
+  fi
   [ -n "$NEW" ] && break
   i=$((i+1)); sleep 1
 done
-[ -z "$NEW" ] && { echo "  ❌ 150s 内没建出网口（看 dmesg；若之前探测失败过，请拔插断电）"; exit 1; }
+if [ -z "$NEW" ]; then
+  echo "  150s 没建出网口 —— 芯片大概率卡死，试一次端口复位"
+  usb_port_reset
+  j=0
+  while [ $j -lt 90 ]; do
+    NEW=$(aic_ifname)
+    [ -n "$NEW" ] && break
+    j=$((j+1)); sleep 1
+  done
+fi
+[ -z "$NEW" ] && { echo "  ❌ 端口复位后仍没建出网口（看 dmesg；再需要就真的拔电了）"; exit 1; }
 # 保险：候选接口绝不能是默认路由所在设备
 DEF=$(ip route show default 2>/dev/null | sed -n 's/.*dev \([A-Za-z0-9._-]*\).*/\1/p' | head -1)
 if [ -n "$DEF" ] && [ "$DEF" = "$NEW" ]; then
@@ -153,6 +258,14 @@ if [ "$NEW" != "$IF" ]; then
 fi
 ip link set "$IF" up
 echo "  网口 $IF OK"
+
+# ── 3.5) 幂等：已经连上且有地址就别再折腾 wpa/dhcp ───────────────
+mkdir -p "$RUN"
+if wpa_cli -p "$RUN" -i "$IF" status 2>/dev/null | grep -q "wpa_state=COMPLETED" && \
+   ip -4 addr show "$IF" 2>/dev/null | grep -q "inet "; then
+  echo "  $IF 已连接且已寻址，phy 已看过，结束"
+  exit 0
+fi
 
 # ── 4) 凭据 ───────────────────────────────────────────────────────────────
 # 规则（实测）：wpa_supplicant 取值 = 剥掉首尾双引号，且**不处理反斜杠转义**。
@@ -205,13 +318,16 @@ echo "  配置生成（凭据 ${#PASS} 字符）"
 killing() { p=$(cat "$1" 2>/dev/null); [ -n "$p" ] && kill "$p" 2>/dev/null; wait 2>/dev/null; }
 killing "$RUN/$IF.pid"
 # 这颗驱动加载后的第一次 scan 会挂住（wpa 永远停在 SCANNING），先踢一次
-[ "$AIC_SCAN_KICK" = "1" ] && iw dev "$IF" scan >/dev/null 2>&1
-wpa_supplicant -i "$IF" -c "$RUN/$IF.conf" -P "$RUN/$IF.pid" -B
+[ "$AIC_SCAN_KICK" = "1" ] && kick_scan "$IF" 20
+# 9>&- 不能省：daemon 会继承 fd 9，把 flock 一直占死 ——
+# 实测 wpa_supplicant/udhcpc 各持一份，之后每次触发都只会得到
+# “另一实例在跑”，直到重启。必须在拉起前关掉这个 fd。
+wpa_supplicant -i "$IF" -c "$RUN/$IF.conf" -P "$RUN/$IF.pid" -B 9>&-
 i=0
 while [ $i -lt 60 ]; do
   wpa_cli -p "$RUN" -i "$IF" status 2>/dev/null | grep -q "wpa_state=COMPLETED" && break
-  [ $i -eq 20 ] && [ "$AIC_SCAN_KICK" = "1" ] && iw dev "$IF" scan >/dev/null 2>&1
-  [ $i -eq 40 ] && [ "$AIC_SCAN_KICK" = "1" ] && iw dev "$IF" scan >/dev/null 2>&1
+  [ $i -eq 20 ] && [ "$AIC_SCAN_KICK" = "1" ] && kick_scan "$IF" 20
+  [ $i -eq 40 ] && [ "$AIC_SCAN_KICK" = "1" ] && kick_scan "$IF" 20
   i=$((i+1)); sleep 1
 done
 ST=$(wpa_cli -p "$RUN" -i "$IF" status 2>/dev/null | grep -E "^wpa_state=|^key_mgmt=|^bssid=" | tr '\n' ' ')
@@ -219,7 +335,7 @@ echo "  wpa: ${ST:-无响应}"
 
 # ── 6) DHCP：只要地址，不碰路由与 DNS ────────────────────────────────────
 killing "$RUN/udhcpc-$IF.pid"
-udhcpc -i "$IF" -s /usr/share/aic-tp/dhcp-only.sh -p "$RUN/udhcpc-$IF.pid" -t 12 -T 5 -b
+udhcpc -i "$IF" -s /usr/share/aic-tp/dhcp-only.sh -p "$RUN/udhcpc-$IF.pid" -t 12 -T 5 -b 9>&-
 IP=""
 i=0
 while [ $i -lt 20 ]; do
