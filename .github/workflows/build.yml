@@ -60,7 +60,8 @@ jobs:
           # 掉进 menuconfig 然后 "Error opening terminal: unknown" 死掉。
           # 先拷包再 defconfig，让包自己的默认值进得了 .config。
           make defconfig
-          make package/kernel/aic8800tp/download package/kernel/aic8800tp/compile -j"$(nproc)"
+          make package/kernel/aic8800tp/download -j1 V=s
+          make package/kernel/aic8800tp/compile -j1 V=s
 
       - name: collect artifacts
         run: |
