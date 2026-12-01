@@ -1,0 +1,13 @@
+#!/bin/sh
+# AIC8800DC（TP-Link Archer TX1U Nano）插入即启用
+#   $PRODUCT 形如 a69c/5721/2.00（ROM-MSC 态）或 2357/147/1.00（WiFi 态）
+[ "$ACTION" = "add" ] || exit 0
+case "$PRODUCT" in
+  a69c/5721/*|2357/147/*|2357/0147/*) : ;;
+  *) exit 0 ;;
+esac
+IF=$(sed -n 's/^AIC_IFNAME="\{0,1\}\([a-zA-Z0-9]*\)"\{0,1\}/\1/p' /etc/aic-tp/config 2>/dev/null)
+[ -n "$IF" ] || IF=aic0
+[ -e "/sys/class/net/$IF" ] && exit 0
+( sleep 3; /usr/sbin/aic-tp-up ) &
+exit 0

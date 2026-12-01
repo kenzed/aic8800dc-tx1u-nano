@@ -1,0 +1,17 @@
+*.o
+*.ko
+*.mod
+*.mod.c
+*.symvers
+*.order
+.tmp_versions/
+dl/
+bin/
+out/
+fw/*.bin
+fw/*.txt
+!fw/SHA256SUMS
+*.log
+.DS_Store
+tags
+compile_commands.json

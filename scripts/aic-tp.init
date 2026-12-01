@@ -1,0 +1,22 @@
+#!/bin/sh /etc/rc.common
+# AIC8800DC (TP-Link Archer TX1U Nano) 开机自启
+#   真正的活都在 /usr/sbin/aic-tp-up；这里只做开机兜底触发 + 干净停止
+START=98
+STOP=10
+
+start() {
+	( /usr/sbin/aic-tp-up & )
+	return 0
+}
+
+stop() {
+	IF=$(sed -n 's/^AIC_IFNAME="\{0,1\}\([a-zA-Z0-9]*\)"\{0,1\}/\1/p' /etc/aic-tp/config 2>/dev/null)
+	[ -n "$IF" ] || IF=aic0
+	RUN=/var/run/aic-tp
+	[ -f "$RUN/$IF.pid" ] && kill "$(cat "$RUN/$IF.pid")" 2>/dev/null
+	[ -f "$RUN/udhcpc-$IF.pid" ] && kill "$(cat "$RUN/udhcpc-$IF.pid")" 2>/dev/null
+	ip link set "$IF" down 2>/dev/null
+	rmmod aic8800_fdrv 2>/dev/null
+	rmmod aic_load_fw 2>/dev/null
+	return 0
+}

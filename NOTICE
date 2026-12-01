@@ -1,0 +1,33 @@
+NOTICE
+======
+
+This repository contains **original patches, build recipes, shell scripts and
+documentation** by the author of this repo, plus references to third-party work.
+It deliberately contains **no third-party source files and no firmware binaries**.
+
+Third-party components referenced (fetch them yourself, see scripts/):
+
+  * Aicsemi AIC8800DC driver BSP, redistributed in patched form as
+    `Kiborgik/aic8800dc-linux-patched` — GPL-3.0
+    https://github.com/Kiborgik/aic8800dc-linux-patched
+    commit tested here: 6ef22608cfb3a765783718926c08e28bde32c87f (2026-11-13)
+
+  * `radxa-pkg/aic8800` (the source used by OpenWrt/ImmortalWrt
+    `package/kernel/aic8800`) — GPL-3.0
+    https://github.com/radxa-pkg/aic8800
+    `patches/100-tp-link-2357-0147.patch` applies to that tree
+    (tested at 89f865b80f5f2ba6c0711c560e1d0191e87a1bf0, 2026-03-10).
+
+  * ImmortalWrt / OpenWrt build system and its `package/kernel/{mac80211,aic8800}`
+    — GPL-2.0-only (Makefiles), with kernel-module sources under their own terms.
+
+  * Firmware blobs under `fw/aic8800DC/` in the upstream driver repositories are
+    Aicsemi Technology (Shanghai) proprietary firmware. **Not redistributed here.**
+    `scripts/fetch-firmware.sh` downloads them and verifies them against
+    `fw/SHA256SUMS`.
+
+Hardware: TP-Link Archer TX1U Nano, USB ID `2357:0147` after mode switch
+(from `a69c:5721` ROM mass-storage mode), Aicsemi AIC8800DC silicon, 2.4 GHz.
+Host used for testing: Cubietech CubieBoard 1 (Allwinner A10, Cortex-A8, 1 GB).
+
+License of this repository's own contents: GPL-3.0-or-later (see LICENSE).

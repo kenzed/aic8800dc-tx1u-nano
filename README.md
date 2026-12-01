@@ -1,0 +1,171 @@
+# TP-Link Archer TX1U Nano (AIC8800DC, `2357:0147`) on OpenWrt / ImmortalWrt
+
+**Status: works.** A `$2` USB Wi-Fi dongle that upstream OpenWrt does not support at all,
+running as a persistent client interface on a 2012-era Allwinner A10 board (1 GB RAM,
+kernel 6.12, no DMA USB).
+
+```
+$ iw dev aic0 link
+Connected to aa:bb:bb:bb:bb:bb (on aic0)
+        SSID: myssid
+        freq: 2437.0
+$ iw dev aic0 station dump | grep bitrate
+        tx bitrate:     229.4 MBit/s 40MHz HE-MCS 9 HE-NSS 1 HE-GI 0 HE-DCM 0
+```
+
+This repo contains **no driver source and no firmware binaries**. It contains:
+
+| | |
+|---|---|
+| `patches/` | the ID-table / chipmatch patch that makes the in-tree packaging accept `2357:0147` |
+| `package/` | an OpenWrt package recipe that builds the working (GPL-3.0) driver for any target |
+| `scripts/` | boot-time bring-up: USB mode switch → module load → rename → WPA supplicant → DHCP |
+| `docs/DIAGNOSIS.md` | the full debugging record, incl. **which driver/firmware combinations fail and why** |
+
+---
+
+## TL;DR
+
+```sh
+# 0. The dongle enumerates as a USB Mass Storage device first (a69c:5721). Switch it:
+usbmode -c <(printf '%s' '{"messages":[],"devices":{"a69c:5721":{"*":{"mode":"StandardEject","msg":[]}}}}') -s
+#    → now 2357:0147 ("AIC8800DC", single interface, 4 bulk endpoints)
+
+# 1. Firmware (not redistributed here; fetched from upstream + checksum verified)
+./scripts/fetch-firmware.sh /lib/firmware/aic8800DC
+
+# 2. Driver — two options, see the matrix below
+#    a) Kiborgik 6.4.3.0-patched.21   → WORKS   (package/kernel/aic8800tp)
+#    b) radxa-pkg / ImmortalWrt 2026.03 + patches/100-tp-link-2357-0147.patch
+#       → module loads, chip identified, firmware uploaded, then LMAC/FMAC never boots
+
+# 3. Bring-up at boot
+./scripts/install-aic-tp.sh   # installs to /usr/lib/aic-tp, /etc/init.d/aic-tp, hotplug hook
+```
+
+---
+
+## The compatibility matrix (this is the actual finding)
+
+Tested on ImmortalWrt 25.12.2 / kernel 6.12.103 / `arm_cortex-a8_vfpv3`, with the same
+dongle on an x86_64 Ubuntu host as the control.
+
+| driver | firmware set | result | where it dies |
+|---|---|---|---|
+| Kiborgik `6.4.3.0-patched.21` | 2022-08-08 build (upstream `fw/aic8800DC`) | **works** | — |
+| ImmortalWrt `aic8800 2026.03.10` + our ID patch | 2025-12-05 build | fails | `Upload fmacfw_calib_*` → `Start app: 00130009` → `-110` (forced DPD calib) |
+| same, `CONFIG_DPD=n CONFIG_FORCE_DPD_CALIB=n` | 2025-12-05 build | fails | `Start app: 00150000, 5` → **4 s of silence, no URB error**, then `err_lmac_reqs` |
+| same, `CONFIG_DPD=n` | 2022-08-08 build | fails | `misc ram init` reads a garbage address (`0x2c01b100`) → `-EPIPE` — new driver vs old firmware |
+
+So: **the ID table was never the hard part.** The 2026 BSP + 2025 firmware pairing is.
+Same driver version string (`rwx v6.4.3.0`) on both hosts; x86 works with the old pairing,
+A10 works with the old pairing too — i.e. it is *not* a USB-host problem.
+
+---
+
+## Why `2357:0147` needs a source patch
+
+`aicwf_usb_chipmatch()` is a hard-coded `if/else` chain over vendor/product IDs. The usual
+"just add it to the table" trick (`new_id`) **kernel-panics** this driver, and mapping the ID
+to `PRODUCT_ID_AIC8800DW` returns `-ENODEV`, because `aicwf_parse_usb()` contains the only
+code path that tolerates a *single*-interface device:
+
+```c
+if (chipid == PRODUCT_ID_AIC8800DC && nInterfaces != 3) {
+        /* AIC8800DC change to AIC8800DW */
+        chipid = PRODUCT_ID_AIC8800DW;
+        continue;
+}
+```
+
+Therefore `patches/100-tp-link-2357-0147.patch` maps the device to **`PRODUCT_ID_AIC8800DC`**
+and lets that existing fallback run. See the patch header for the reasoning.
+
+---
+
+## Runtime scripts (`aic-tp`)
+
+`aic0` is deliberately a **second interface only**: it gets an IP address and nothing else.
+No default route, no DNS — so it can never take your primary uplink with it.
+
+```sh
+ping -I aic0 10.0.0.1     # works
+ping -I aic0 223.5.5.5    # fails by design
+# borrow it for a WAN test instead:
+ip route add default via 10.0.0.1 dev aic0 table 100
+ip rule add from <aic0-ip> table 100
+```
+
+Files installed:
+
+| path | role |
+|---|---|
+| `/usr/lib/aic-tp/{aic_load_fw,aic8800_fdrv}.ko` | driver, kept out of `/lib/modules` |
+| `/usr/sbin/aic-tp-up` | mode switch → unload vendor modules → insmod → rename → wpa → dhcp → self-check |
+| `/usr/share/aic-tp/dhcp-only.sh` | udhcpc hook that only does `ip addr add` |
+| `/etc/hotplug.d/usb/25-aic-tp` | plug-in trigger |
+| `/etc/init.d/aic-tp` (S98) | boot fallback trigger + clean stop |
+| `/etc/aic-tp/config` | SSID / interface name / key source (see `etc/aic-tp.conf`) |
+
+The Wi-Fi key is **never stored in this repo or in the scripts**: at run time it is read from
+`uci get wireless.@wifi-iface[N].key` matching your SSID, or from `/etc/aic-tp/psk`
+(mode `0600`) if you set `AIC_KEY_SOURCE=file`.
+
+---
+
+## Gotchas that cost hours (all encoded in the scripts)
+
+1. **A failed probe leaves the chip half-dead.** After any probe error, `chip_id` reads come
+   back wrong (`chip_sub_id` silently falls back to `0`, so the driver downloads the *wrong*
+   firmware generation), followed by `-EPIPE` / `can't set config #1, error -110`.
+   **You must unplug/replug between experiments** — otherwise you are observing a corpse.
+   `scripts/aic-probe-watch.sh` implements the "wait for a fresh insertion, probe exactly once"
+   discipline that made this diagnosable.
+2. **No WPA3-SAE.** This driver uses `cfg80211_connect` (the 4-way handshake happens in
+   firmware), so user-space SAE is impossible. The symptom is misleading:
+   `CTRL-EVENT-ASSOC-REJECT bssid=00:00:00:00:00:00 status_code=1` — a *local* rejection,
+   not one from the AP, and not a single SAE frame is transmitted.
+   On a WPA2/WPA3-mixed AP, `key_mgmt=WPA-PSK` joins fine.
+3. **`wpa_supplicant.conf` value parsing strips surrounding double quotes and does NOT
+   process backslash escapes.** For a passphrase that ends in `\` (1097-byte userconfig,
+   `xtal_cap` …):
+   | written | supplicant sees | result |
+   |---|---|---|
+   | `psk="pw\\"` | `pw\\` | ❌ 4-way handshake fails |
+   | `psk=pw\` | config parse dies, process exits | ❌ |
+   | `psk="pw\"` | `pw\` after quote stripping | ✅ |
+4. **`blacklist` does not stop `/etc/modules.d/` auto-load.** OpenWrt's `kmodloader` inserts
+   those explicitly; the vendor `aic_load_fw` then squats the module name and our driver dies
+   with `Unknown symbol get_fw_path`. Rename the `modules.d` entries *and* `rmmod` defensively.
+5. **This driver is compiled with `CONFIG_DPD=y CONFIG_FORCE_DPD_CALIB=y`** — forced on-device
+   DPD calibration whose failure aborts `probe()`. If a firmware build cannot serve the
+   calibration app, no combination of userconfig will save you.
+6. The Kiborgik build hard-codes its firmware path to `/vendor/etc/firmware`. Either rebuild
+   with `CONFIG_AIC_FW_PATH=/lib/firmware` or `ln -sfn /lib/firmware /vendor/etc/firmware`.
+
+---
+
+## Limitations
+
+* 2.4 GHz only (`is 5g support = 0`), 802.11ax-capable rates on a good AP.
+* Third-party-maintained driver (`6.4.3.0-patched`); do not make it your only uplink until it
+  has survived a week of your real traffic.
+* `iw dev aic0 get power_save` → `Not supported` (driver does not implement it).
+* WPA3-SAE: no (see above).
+
+## Upstream
+
+* `patches/100-tp-link-2357-0147.patch` is written against the OpenWrt/ImmortalWrt
+  `package/kernel/aic8800` layout and is meant to be upstreamed there — those packages
+  currently have zero hits for `2357`, `0147` or `TP-Link`.
+* The `err_lmac_reqs` result for the 2026 BSP is reproducible; the useful bug report is
+  "forced DPD calib + `Start app: 00150000` never answered on a single-interface DC variant".
+
+## Attribution & license
+
+* Driver sources: [xtp-Kiborgik/aic8800dc-linux-patched](https://github.com/xtp-Kiborgik/aic8800dc-linux-patched)
+  and [radxa-pkg/aic8800](https://github.com/radxa-pkg/aic8800), both GPL-3.0 (see `NOTICE`).
+* Our patches, recipes and shell scripts: GPL-3.0-or-later (`LICENSE`).
+* **Firmware is not included and not redistributed.** It is fetched by
+  `scripts/fetch-firmware.sh` from the upstream repository and checksum-verified;
+  its own redistribution terms are Aicsemi's.

@@ -1,0 +1,187 @@
+#!/bin/sh
+# aic-tp-up — bring up a TP-Link Archer TX1U Nano (AIC8800DC, 2357:0147) on OpenWrt.
+#
+#   ROM-MSC → WiFi mode → unload vendor modules → insmod ours → rename → WPA → DHCP
+#
+# This interface is intentionally a SECONDARY interface: it receives an address and
+# nothing else (no default route, no DNS) so it can never hijack your primary uplink.
+#
+# Config: /etc/aic-tp/config   (see etc/aic-tp.conf in this repo)
+# Log:    /tmp/aic-tp.log
+LOG=/tmp/aic-tp.log
+exec >>"$LOG" 2>&1
+echo "════ $(date '+%F %T') aic-tp-up ════"
+
+CONF=/etc/aic-tp/config
+AIC_SSID=""; AIC_IFNAME="aic0"; AIC_KEY_SOURCE="uci"; AIC_KEY_FILE="/etc/aic-tp/psk"
+AIC_DRIVER_DIR=/usr/lib/aic-tp; AIC_SCAN_KICK=1
+[ -f "$CONF" ] && . "$CONF"
+[ -n "$AIC_SSID" ] || { echo "  ❌ \$AIC_SSID 未设置（编辑 $CONF）"; exit 1; }
+
+RUN=/var/run/aic-tp
+IF="$AIC_IFNAME"
+
+# 一次只跑一个实例（hotplug 会被 MSC 态和 WiFi 态各触发一次）
+exec 9>/tmp/aic-tp.lock
+flock -n 9 || { echo "  另一实例在跑，跳过"; exit 0; }
+
+[ -e "/sys/class/net/$IF" ] && { echo "  $IF 已存在，无需处理"; exit 0; }
+
+find_dev() {
+  for d in /sys/bus/usb/devices/?-?; do
+    [ -f "$d/idVendor" ] || continue
+    vp="$(cat "$d/idVendor" 2>/dev/null):$(cat "$d/idProduct" 2>/dev/null)"
+    case "$vp" in a69c:*|2357:*) echo "$d"; return ;; esac
+  done
+}
+cur() { echo "$(cat "$1/idVendor" 2>/dev/null):$(cat "$1/idProduct" 2>/dev/null)"; }
+
+D=$(find_dev)
+[ -z "$D" ] && { echo "  卡不在 USB 总线上"; exit 0; }
+echo "  设备 $(basename "$D") = $(cur "$D")"
+
+# ── 1) ROM-MSC (a69c:5721) → WiFi (2357:0147) ────────────────────────────
+case "$(cur "$D")" in
+  *5721)
+    if command -v usbmode >/dev/null 2>&1; then
+      printf '%s' '{"messages":[],"devices":{"a69c:5721":{"*":{"mode":"StandardEject","msg":[]}}}}' > /tmp/aic-tp.json
+      usbmode -c /tmp/aic-tp.json -s >/dev/null 2>&1
+    elif command -v eject >/dev/null 2>&1; then
+      # 退而求其次：SCSI eject 也能触发切换（但别对 ROM-MSC 做 unbind/rmmod usb-storage）
+      eject "$(readlink -f /sys/bus/usb/devices/1-1*/block/sd* 2>/dev/null | head -1 | xargs basename 2>/dev/null)" >/dev/null 2>&1
+    else
+      echo "  ❌ 需要 usbmode 或 eject 来切模式"
+      exit 1
+    fi
+    i=0
+    while [ $i -lt 20 ]; do
+      D=$(find_dev); case "$(cur "$D")" in *0147) break ;; esac
+      i=$((i+1)); sleep 1
+    done
+    ;;
+esac
+case "$(cur "$D")" in
+  *0147) echo "  模式 OK (2357:0147)";;
+  *) echo "  ❌ 没切到 WiFi 态（当前 $(cur "$D")）"; exit 1;;
+esac
+sleep 2
+
+# ── 2) 驱动 ───────────────────────────────────────────────────────────────
+# 重要：厂商模块常常由 /etc/modules.d/* 被**显式加载**，modprobe blacklist 拦不住。
+# 它一旦占住 aic_load_fw 这个名字，我们的 fdrv 就 Unknown symbol get_fw_path。
+if [ ! -d /sys/module/aic8800_fdrv ]; then
+  for m in aic8800DC_fdrv aic_btusb aic_load_fw; do
+    if lsmod | grep -q "^$m "; then
+      if rmmod "$m" 2>/dev/null; then echo "  卸载厂商模块 $m"; else echo "  ⚠ 卸不掉 $m"; fi
+    fi
+  done
+  modprobe cfg80211 2>/dev/null
+  insmod "$AIC_DRIVER_DIR/aic_load_fw.ko" 2>&1
+  insmod "$AIC_DRIVER_DIR/aic8800_fdrv.ko" 2>&1
+fi
+[ -d /sys/module/aic8800_fdrv ] || { echo "  ❌ 驱动没起来"; exit 1; }
+echo "  驱动 OK"
+
+# ── 3) 等网口出现并改名 ───────────────────────────────────────────────────
+NEW=""
+i=0
+while [ $i -lt 40 ]; do
+  NEW=$(iw dev | grep -oE "Interface [a-z0-9]+" | awk '{print $2}' \
+        | grep -v "^${IF}$" | head -1)
+  [ -n "$NEW" ] && break
+  i=$((i+1)); sleep 1
+done
+[ -z "$NEW" ] && { echo "  ❌ 40s 内没建出网口（看 dmesg；若之前探测失败过，请拔插断电）"; exit 1; }
+if [ "$NEW" != "$IF" ]; then
+  ip link set "$NEW" down 2>/dev/null
+  ip link set "$NEW" name "$IF" 2>&1 || { echo "  ❌ 改名 $NEW→$IF 失败"; exit 1; }
+fi
+ip link set "$IF" up
+echo "  网口 $IF OK"
+
+# ── 4) 凭据 ───────────────────────────────────────────────────────────────
+# 规则（实测）：wpa_supplicant 取值 = 剥掉首尾双引号，且**不处理反斜杠转义**。
+# 所以以反斜杠结尾的口令必须原样加引号：psk="pw\"
+get_key() {
+  case "$AIC_KEY_SOURCE" in
+    file) [ -f "$AIC_KEY_FILE" ] && head -1 "$AIC_KEY_FILE" ;;
+    uci)
+      i=0
+      while [ $i -lt 8 ]; do
+        s=$(uci -q get "wireless.@wifi-iface[$i].ssid")
+        k=$(uci -q get "wireless.@wifi-iface[$i].key")
+        [ "$s" = "$AIC_SSID" ] && [ -n "$k" ] && { printf '%s' "$k"; return; }
+        i=$((i+1))
+      done ;;
+  esac
+}
+PASS=$(get_key)
+if [ -z "$PASS" ]; then
+  echo "  ❌ 拿不到口令（AIC_KEY_SOURCE=$AIC_KEY_SOURCE，SSID=$AIC_SSID）"
+  echo "     可改为 AIC_KEY_SOURCE=file 并把口令写进 $AIC_KEY_FILE（chmod 600）"
+  exit 1
+fi
+
+mkdir -p "$RUN"
+{
+  echo "ctrl_interface=$RUN"
+  # 注意：wpad-basic 没编入 update_config，写那行会让整份配置解析失败
+  echo "network={"
+  if [ ${#PASS} -eq 64 ]; then
+    # 64 位十六进制 = 直接给 PMK，彻底绕开口令转义问题
+    echo "  ssid=\"$AIC_SSID\""
+    echo "  key_mgmt=WPA-PSK"
+    echo "  psk=$PASS"
+    echo "  ieee80211w=0"
+  else
+    echo "  ssid=\"$AIC_SSID\""
+    # AIC 驱动是 cfg80211_connect 全卸载型，不支持用户态 SAE，只能 WPA2-PSK
+    echo "  key_mgmt=WPA-PSK"
+    echo "  psk=\"$PASS\""
+    echo "  ieee80211w=0"
+  fi
+  echo "  scan_ssid=0"
+  echo "}"
+} > "$RUN/$IF.conf"
+echo "  配置生成（凭据 ${#PASS} 字符）"
+
+# ── 5) wpa_supplicant ────────────────────────────────────────────────────
+kill "$(cat "$RUN/$IF.pid" 2>/dev/null)" 2>/dev/null
+# 这颗驱动加载后的第一次 scan 会挂住（wpa 永远停在 SCANNING），先踢一次
+[ "$AIC_SCAN_KICK" = "1" ] && iw dev "$IF" scan >/dev/null 2>&1
+wpa_supplicant -i "$IF" -c "$RUN/$IF.conf" -P "$RUN/$IF.pid" -B
+i=0
+while [ $i -lt 60 ]; do
+  wpa_cli -p "$RUN" -i "$IF" status 2>/dev/null | grep -q "wpa_state=COMPLETED" && break
+  [ $i -eq 20 ] && [ "$AIC_SCAN_KICK" = "1" ] && iw dev "$IF" scan >/dev/null 2>&1
+  [ $i -eq 40 ] && [ "$AIC_SCAN_KICK" = "1" ] && iw dev "$IF" scan >/dev/null 2>&1
+  i=$((i+1)); sleep 1
+done
+ST=$(wpa_cli -p "$RUN" -i "$IF" status 2>/dev/null | grep -E "^wpa_state=|^key_mgmt=|^bssid=" | tr '\n' ' ')
+echo "  wpa: ${ST:-无响应}"
+
+# ── 6) DHCP：只要地址，不碰路由与 DNS ────────────────────────────────────
+kill "$(cat "$RUN/udhcpc-$IF.pid" 2>/dev/null)" 2>/dev/null
+udhcpc -i "$IF" -s /usr/share/aic-tp/dhcp-only.sh -p "$RUN/udhcpc-$IF.pid" -t 12 -T 5 -b
+IP=""
+i=0
+while [ $i -lt 20 ]; do
+  IP=$(ip -4 addr show "$IF" 2>/dev/null | grep -oE "inet [0-9.]+" | head -1)
+  [ -n "$IP" ] && break
+  i=$((i+1)); sleep 1
+done
+echo "  $IF ${IP:-无地址}"
+
+# ── 7) 自检 ───────────────────────────────────────────────────────────────
+if [ -n "$IP" ]; then
+  GW=$(ip route show default 2>/dev/null | sed -n 's/^default via \([0-9][0-9.]*\) .*/\1/p' | head -1)
+  if [ -n "$GW" ]; then
+    if ping -c 3 -W 3 -I "$IF" "$GW" >/dev/null 2>&1; then
+      echo "  ✅ 经 $IF 可达网关 $GW"
+    else
+      echo "  ⚠ 经 $IF ping $GW 不通（检查 ip route 是否有该网段路由）"
+    fi
+  fi
+  iw dev "$IF" link 2>/dev/null | head -3 | sed 's/^/    /'
+fi
+echo "════ 完成 $(date '+%T') ════"
