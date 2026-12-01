@@ -107,8 +107,8 @@ aic_ifname() {
   done
   [ -n "$phyline" ] || return 0
   iw dev 2>/dev/null | awk -v phy="$phyline" '
-    $1 ~ /^phy#/        { cur = substr($1, 5) }
-    $1 == "Interface" && cur == phy { print $2 }
+    $1 ~ /^phy#/ { cur = substr($1, 5) }        # phy#2 -> 2
+    $1 == "Interface" && cur == substr(phy, 4) { print $2 }   # phy2 -> 2
   '
 }
 NEW=""
