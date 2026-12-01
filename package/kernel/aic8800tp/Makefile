@@ -17,8 +17,10 @@ include $(TOPDIR)/rules.mk
 include $(INCLUDE_DIR)/kernel.mk
 
 PKG_NAME:=aic8800tp
-PKG_VERSION:=6.4.3.0-patched.21
-PKG_RELEASE:=1
+# 驱动自带的版本号是 6.4.3.0-patched.21；apk 的版本语法不接受 '-'，
+# 所以补丁级别放到 PKG_RELEASE（r21 == patched.21）。
+PKG_VERSION:=6.4.3.0
+PKG_RELEASE:=21
 
 PKG_SOURCE_PROTO:=git
 PKG_SOURCE_URL:=https://github.com/Kiborgik/aic8800dc-linux-patched
@@ -60,10 +62,14 @@ NOSTDINC_FLAGS:= \
 	-include backport/backport.h \
 	-DBUILD_OPENWRT
 
+# 注意：固件目录**不**在这里定。fdrv 的 CONFIG_AIC_FW_PATH 写死为
+# /vendor/etc/firmware 且命令行传不进去；真正的开关是 aic_load_fw 的
+# aic_fw_path 模块参数（get_fw_path() 就来自那里）。
+# → 运行时：insmod aic_load_fw.ko aic_fw_path=/lib/firmware
+# → 驱动读 /lib/firmware/aic8800DC/，正好是 fetch-firmware.sh 的默认位置。
 define Build/Compile
 	+$(KERNEL_MAKE) M="$(PKG_BUILD_DIR)/drivers/aic8800" \
 		NOSTDINC_FLAGS="$(NOSTDINC_FLAGS)" \
-		CONFIG_AIC_FW_PATH="/lib/firmware" \
 		CONFIG_PLATFORM_UBUNTU=n \
 		CFG80211_HDR="$(STAGING_DIR)/usr/include/mac80211/net/cfg80211.h" \
 		modules

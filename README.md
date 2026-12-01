@@ -134,14 +134,33 @@ The Wi-Fi key is **never stored in this repo or in the scripts**: at run time it
    | `psk="pw\\"` | `pw\\` | ❌ 4-way handshake fails |
    | `psk=pw\` | config parse dies, process exits | ❌ |
    | `psk="pw\"` | `pw\` after quote stripping | ✅ |
-4. **`blacklist` does not stop `/etc/modules.d/` auto-load.** OpenWrt's `kmodloader` inserts
-   those explicitly; the vendor `aic_load_fw` then squats the module name and our driver dies
-   with `Unknown symbol get_fw_path`. Rename the `modules.d` entries *and* `rmmod` defensively.
+4. **Uninstall the vendor kmods — renaming `/etc/modules.d/` entries is not enough.**
+   `kmodloader` coldplug matches `/lib/modules/*/modules.alias`, so as long as
+   `kmod-aic8800-usb` is *installed*, its `aic_load_fw` loads the moment the ROM-MSC device
+   appears, squats the module name, and our driver dies with `Unknown symbol get_fw_path`.
+   `apk del kmod-aic8800-usb kmod-aic8800-btusb` (that also purges `aic8800-usb-firmware`;
+   `rtl8192cu` survived the collateral `kmod-regmap-core` removal here, but check your own
+   primary driver afterwards). Then `grep aic8800 /lib/modules/*/modules.alias` must be empty.
 5. **This driver is compiled with `CONFIG_DPD=y CONFIG_FORCE_DPD_CALIB=y`** — forced on-device
    DPD calibration whose failure aborts `probe()`. If a firmware build cannot serve the
    calibration app, no combination of userconfig will save you.
-6. The Kiborgik build hard-codes its firmware path to `/vendor/etc/firmware`. Either rebuild
-   with `CONFIG_AIC_FW_PATH=/lib/firmware` or `ln -sfn /lib/firmware /vendor/etc/firmware`.
+6. **The firmware path knob is a module parameter, not a build flag.** `aic8800_fdrv`'s
+   `CONFIG_AIC_FW_PATH` is hard-assigned to `/vendor/etc/firmware` inside its own Makefile and
+   never reaches `ccflags`, so passing it on the command line silently does nothing. The path
+   actually used comes from `get_fw_path()`, exported by **`aic_load_fw`**, whose `aic_fw_path`
+   is a `module_param_string`:
+   ```sh
+   insmod aic_load_fw.ko aic_fw_path=/lib/firmware    # driver then reads /lib/firmware/aic8800DC/
+   ```
+   Only pre-built modules without that parameter need the `/vendor/etc/firmware` symlink
+   (`aic-tp-up` detects this and falls back automatically).
+7. **Never rename "the first interface that is not `aic0`".** When the probe fails, that
+   heuristic picks your *primary* uplink and renames it — killing the session you are debugging
+   from. Resolve the interface from sysfs via the card's own USB interface
+   (`/sys/class/ieee80211/phyN/device → …/1-1:1.0`) and refuse anything carrying the default
+   route. `aic-tp-up` does both.
+8. **After a hard reset the dongle may stop enumerating at all** (not even as ROM-MSC). A warm
+   reboot does not recover it — `reboot` leaves VBUS on; pull power.
 
 ---
 

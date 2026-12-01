@@ -30,6 +30,7 @@ AIC_IFNAME="aic0"
 AIC_KEY_SOURCE="uci"
 AIC_KEY_FILE="/etc/aic-tp/psk"
 AIC_DRIVER_DIR="/usr/lib/aic-tp"
+AIC_FW_DIR="/lib/firmware"
 AIC_SCAN_KICK="1"
 EOF
   chmod 600 /etc/aic-tp/config
@@ -38,19 +39,37 @@ else
   echo "   已存在，未覆盖"
 fi
 
-echo "4) 让厂商 aic8800 模块不再自启"
-# blacklist 拦不住 kmodloader 对 /etc/modules.d/* 的显式加载，必须改名
+echo "4) 让厂商 aic8800 驱动彻底让位"
+# blacklist 拦不住 kmodloader 对 /etc/modules.d/* 的显式加载；
+# 而**只要包还装着**，冷插时按 modules.alias 也会自动加它。
+# 所以必须真卸：apk del 后 grep modules.alias 应为空。
+VEND=$(apk info 2>/dev/null | grep -E '^(kmod-aic8800|aic8800-usb-firmware)' | tr '\n' ' ')
+if [ -n "$VEND" ]; then
+  echo "   卸载: $VEND"
+  # 先存一份它带的固件，万一跟我们的同名目录被误删
+  tar czf /root/aic-fw.vendor-prev.tgz -C /lib/firmware aic8800DC 2>/dev/null
+  apk del $VEND >/dev/null 2>&1
+  n=$(grep -ac aic8800 /lib/modules/*/modules.alias 2>/dev/null | awk -F: '{s+=$1} END{print s+0}')
+  echo "   modules.alias 里 aic8800 条目: $n（应为 0）"
+  if [ ! -d /lib/firmware/aic8800DC ]; then
+    echo "   ⚠ 固件目录被连带删了，从备份恢复"
+    tar xzf /root/aic-fw.vendor-prev.tgz -C /lib/firmware 2>/dev/null
+  fi
+fi
+# 重命名单作双保险
 for f in /etc/modules.d/aic8800-usb /etc/modules.d/aic8800-btusb; do
   [ -f "$f" ] && mv "$f" "$f.disabled" && echo "   $f → $f.disabled"
 done
 mkdir -p /etc/modprobe.d
 printf 'blacklist %s\n' aic_btusb aic_load_fw aic8800DC_fdrv aic8800_fdrv > /etc/modprobe.d/aic-blacklist.conf
 
-echo "5) 驱动硬编码固件路径的兜底（Kiborgik 默认 /vendor/etc/firmware）"
-if grep -q '/vendor/etc/firmware' /sys/module/ 2>/dev/null || \
-   strings /usr/lib/aic-tp/aic8800_fdrv.ko | grep -q '^/vendor/etc/firmware$'; then
-  mkdir -p /vendor/etc && ln -sfn /lib/firmware /vendor/etc/firmware
-  echo "   /vendor/etc/firmware → /lib/firmware"
+echo "5) 固件目录（不需要 /vendor 软链）"
+# 驱动读 $AIC_FW_DIR/aic8800DC/，路径由 aic_load_fw 的 aic_fw_path 模块参数决定；
+# 只有预编译、不带该参数的驱动才需要 /vendor/etc/firmware 软链兼容。
+if [ -d /lib/firmware/aic8800DC ]; then
+  echo "   已有 /lib/firmware/aic8800DC（$(ls /lib/firmware/aic8800DC | wc -l) 个文件）"
+else
+  echo "   ⚠ 缺 /lib/firmware/aic8800DC —— 先跑 scripts/fetch-firmware.sh"
 fi
 
 echo "6) 自启"
