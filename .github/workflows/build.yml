@@ -59,6 +59,17 @@ jobs:
           # SDK 包内不带 .config（它是第一次 make 时生成的），没有 tty 时会直接
           # 掉进 menuconfig 然后 "Error opening terminal: unknown" 死掉。
           # 先拷包再 defconfig，让包自己的默认值进得了 .config。
+          # 干净 SDK 的 defconfig 不开 11AC/11AX/11BE，mac80211 会直接拒绝构建
+          # （症状：make package/kernel/mac80211/compile 不到 0.1 秒就失败，无报错）。
+          if ! grep -q '^CONFIG_DRIVER_11AC_SUPPORT=y' .config; then
+            cat >> .config <<EOF
+          CONFIG_DRIVER_11N_SUPPORT=y
+          CONFIG_DRIVER_11AC_SUPPORT=y
+          CONFIG_DRIVER_11AX_SUPPORT=y
+          CONFIG_DRIVER_11BE_SUPPORT=y
+          CONFIG_WPA_MBO_SUPPORT=y
+          EOF
+          fi
           make defconfig
           # 外部驱动要用 mac80211 的 backport 头文件（NOSTDINC_FLAGS 里的
           # -include backport/autoconf.h）。干净 SDK 里 staging 还没装它，
