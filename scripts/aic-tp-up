@@ -14,7 +14,7 @@ echo "════ $(date '+%F %T') aic-tp-up ════"
 
 CONF=/etc/aic-tp/config
 AIC_SSID=""; AIC_IFNAME="aic0"; AIC_KEY_SOURCE="uci"; AIC_KEY_FILE="/etc/aic-tp/psk"
-AIC_DRIVER_DIR=/usr/lib/aic-tp; AIC_SCAN_KICK=1; AIC_FW_DIR=/lib/firmware
+AIC_DRIVER_DIR=/usr/lib/aic-tp; AIC_SCAN_KICK=1; AIC_FW_DIR=/lib/firmware; AIC_DBG=1
 [ -f "$CONF" ] && . "$CONF"
 [ -n "$AIC_SSID" ] || { echo "  ❌ \$AIC_SSID 未设置（编辑 $CONF）"; exit 1; }
 
@@ -80,7 +80,7 @@ if [ ! -d /sys/module/aic8800_fdrv ]; then
   # module_param_string。fdrv 自己的 CONFIG_AIC_FW_PATH 是编译期的、写死为
   # /vendor/etc/firmware，命令行传不进去。所以这里传参，不建 /vendor 软链。
   insmod "$AIC_DRIVER_DIR/aic_load_fw.ko" aic_fw_path="$AIC_FW_DIR" 2>&1
-  insmod "$AIC_DRIVER_DIR/aic8800_fdrv.ko" 2>&1
+  insmod "$AIC_DRIVER_DIR/aic8800_fdrv.ko" aicwf_dbg_level="$AIC_DBG" 2>&1
   # 预编译驱动没这个参数时退回软链
   if [ ! -e /sys/module/aic_load_fw/parameters/aic_fw_path ]; then
     mkdir -p /vendor/etc && ln -sfn "$AIC_FW_DIR" /vendor/etc/firmware
@@ -94,32 +94,37 @@ echo "  驱动 OK"
 # 只认挂在本卡 USB 接口（如 1-1:1.0）下的 phy。
 # 不要用“第一个不叫 aic0 的接口”这种写法 —— probe 失败时它会把主链路改掉。
 aic_ifname() {
-  ui="$(basename "$D"):1.0"
+  # 先按 USB 路径找到本卡的 phy（device 符号链接可能是 …/1-1 或 …/1-1:1.0），
+  # 再用 iw dev 只在该 phy 下取接口名。
+  # 别用 /sys/class/ieee80211/phyN/net —— 这内核上没有那个目录。
+  ui=$(basename "$D")
+  phyline=""
   for p in /sys/class/ieee80211/phy*; do
     [ -d "$p" ] || continue
     case "$(readlink -f "$p/device" 2>/dev/null)" in
-      */"$ui") : ;;
-      *) continue ;;
+      */"$ui"|*/"$ui":*) phyline=$(basename "$p"); break ;;
     esac
-    for n in "$p"/net/*; do
-      [ -e "$n" ] && { basename "$n"; return; }
-    done
   done
+  [ -n "$phyline" ] || return 0
+  iw dev 2>/dev/null | awk -v phy="$phyline" '
+    $1 ~ /^phy#/        { cur = substr($1, 5) }
+    $1 == "Interface" && cur == phy { print $2 }
+  '
 }
 NEW=""
 i=0
-while [ $i -lt 40 ]; do
+while [ $i -lt 150 ]; do
   NEW=$(aic_ifname)
   [ -n "$NEW" ] && break
   i=$((i+1)); sleep 1
 done
+[ -z "$NEW" ] && { echo "  ❌ 150s 内没建出网口（看 dmesg；若之前探测失败过，请拔插断电）"; exit 1; }
 # 保险：候选接口绝不能是默认路由所在设备
 DEF=$(ip route show default 2>/dev/null | sed -n 's/.*dev \([A-Za-z0-9._-]*\).*/\1/p' | head -1)
 if [ -n "$DEF" ] && [ "$DEF" = "$NEW" ]; then
   echo "  候选接口 $NEW 正承载默认路由，拒接改名（避免自断上联）"
   exit 1
 fi
-[ -z "$NEW" ] && { echo "  ❌ 40s 内没建出网口（看 dmesg；若之前探测失败过，请拔插断电）"; exit 1; }
 if [ "$NEW" != "$IF" ]; then
   ip link set "$NEW" down 2>/dev/null
   ip link set "$NEW" name "$IF" 2>&1 || { echo "  ❌ 改名 $NEW→$IF 失败"; exit 1; }

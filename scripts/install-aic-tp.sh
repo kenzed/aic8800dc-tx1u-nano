@@ -63,7 +63,43 @@ done
 mkdir -p /etc/modprobe.d
 printf 'blacklist %s\n' aic_btusb aic_load_fw aic8800DC_fdrv aic8800_fdrv > /etc/modprobe.d/aic-blacklist.conf
 
-echo "5) 固件目录（不需要 /vendor 软链）"
+echo "5) 把这块卡从 netifd 手里拿回来"
+# 默认镜像里通常有一个**不带 path** 的 wifi-device + 一个 mode=ap 的
+# wifi-iface（ImmortalWrt/OpenWrt 的 default_radio0）。netifd 会把它绑到
+# 任何没被认领的 phy 上——包括我们这块卡，于是它变成 br-lan 里的一个 AP，
+# 而 aic-tp 永远等不到自己的网口（症状：“150s 内没建出网口”，而且时好时坏）。
+AICPHY=""
+for p in /sys/class/ieee80211/phy*; do
+  [ -d "$p" ] || continue
+  case "$(readlink -f "$p/device" 2>/dev/null)" in
+    *1c14000*|*/1-1|*/1-1:1.*) AICPHY=$(basename "$p");;
+  esac
+done
+if [ -n "$AICPHY" ]; then
+  P=$(readlink -f "/sys/class/ieee80211/$AICPHY/device" | sed 's|^/sys/devices/||')
+  AUI=$(echo "$P" | sed 's|.*/\(usb[0-9]/.*\)|\1|')
+  SEC=""
+  for s in $(uci -q show wireless | grep -a '=wifi-device' | cut -d. -f2); do
+    case "$(uci -q get wireless.$s.path 2>/dev/null)" in *"$AUI"*) SEC=$s; break;; esac
+  done
+  [ -z "$SEC" ] && { SEC=aicradio; uci -q set wireless.$SEC=wifi-device
+    uci -q set wireless.$SEC.type=mac80211
+    uci -q set wireless.$SEC.band=2g
+    uci -q set wireless.$SEC.path="$P"; }
+  echo "   phy=$AICPHY  path=$P  uci radio=${SEC:-新建}"
+  for i in $(uci -q show wireless | grep -a "device='$SEC'" | cut -d. -f2); do
+    echo "   删除挂在该 radio 上的接口: $i ($(uci -q get wireless.$i.mode))"
+    uci -q delete wireless.$i
+  done
+  uci -q set wireless.$SEC.disabled=1; uci -q commit wireless
+  echo "   已置 disabled=1；wifi reload 后生效"
+else
+  echo "   没插卡，跳过。插卡后请确认："
+  echo "     uci show wireless | grep -E \"path=|mode='ap'\""
+  echo "   若本卡的 radio 上挂着 AP，就 uci set wireless.<radio>.disabled=1 并删那个接口"
+fi
+
+echo "6) 固件目录（不需要 /vendor 软链）"
 # 驱动读 $AIC_FW_DIR/aic8800DC/，路径由 aic_load_fw 的 aic_fw_path 模块参数决定；
 # 只有预编译、不带该参数的驱动才需要 /vendor/etc/firmware 软链兼容。
 if [ -d /lib/firmware/aic8800DC ]; then
@@ -72,7 +108,7 @@ else
   echo "   ⚠ 缺 /lib/firmware/aic8800DC —— 先跑 scripts/fetch-firmware.sh"
 fi
 
-echo "6) 自启"
+echo "7) 自启"
 /etc/init.d/aic-tp enable
 echo "   已 enable（S98/K10）"
 

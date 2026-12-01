@@ -188,3 +188,11 @@ The Wi-Fi key is **never stored in this repo or in the scripts**: at run time it
 * **Firmware is not included and not redistributed.** It is fetched by
   `scripts/fetch-firmware.sh` from the upstream repository and checksum-verified;
   its own redistribution terms are Aicsemi's.
+
+9. **netifd will steal the radio.** A default image carries a `wifi-device` with no `path`
+   plus a `mode=ap` interface (`default_radio0`, SSID `ImmortalWrt`). netifd binds that to any
+   unclaimed phy — including this dongle — so the card turns into an AP bridged into `br-lan`
+   and the bring-up script waits forever for an interface that netifd already renamed
+   (`phy1-ap0`). Symptom: works sometimes, depending on who wins the race at boot.
+   Fix: give the card its own path-matched `wifi-device` with `disabled=1` and delete the AP
+   interface hanging off it (`install-aic-tp.sh` step 5 does this).
