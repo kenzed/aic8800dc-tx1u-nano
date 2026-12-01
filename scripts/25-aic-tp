@@ -6,7 +6,9 @@ case "$PRODUCT" in
   a69c/5721/*|2357/147/*|2357/0147/*) : ;;
   *) exit 0 ;;
 esac
-IF=$(sed -n 's/^AIC_IFNAME="\{0,1\}\([a-zA-Z0-9]*\)"\{0,1\}/\1/p' /etc/aic-tp/config 2>/dev/null)
+# BusyBox 的 sed 不支持 \{0,1\}：它报 Invalid contents of {} 并空手而归，
+# 于是 IF 永远退化成 aic0 —— AIC_IFNAME 改成别的名字时这里的“已存在”判断就失真了。
+IF=$(grep '^AIC_IFNAME=' /etc/aic-tp/config 2>/dev/null | head -1 | sed 's/^[^=]*=//; s/^"//; s/"$//')
 [ -n "$IF" ] || IF=aic0
 [ -e "/sys/class/net/$IF" ] && exit 0
 ( sleep 3; /usr/sbin/aic-tp-up ) &

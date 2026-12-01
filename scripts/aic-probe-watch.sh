@@ -15,7 +15,8 @@ KO="$1"; LFW="$2"
 say() { echo "$@" | tee -a "$LOG"; }
 
 find_dev() {
-  for d in /sys/bus/usb/devices/?-?; do
+  # *-* 而不是 ?-? ：卡过 hub 时设备名是 1-1.2，?-? 匹配不到
+  for d in /sys/bus/usb/devices/*-*; do
     [ -f "$d/idVendor" ] || continue
     vp="$(cat "$d/idVendor" 2>/dev/null):$(cat "$d/idProduct" 2>/dev/null)"
     case "$vp" in a69c:*|2357:*) echo "$d"; return ;; esac

@@ -163,6 +163,53 @@ The Wi-Fi key is **never stored in this repo or in the scripts**: at run time it
    route. `aic-tp-up` does both.
 8. **After a hard reset the dongle may stop enumerating at all** (not even as ROM-MSC). A warm
    reboot does not recover it — `reboot` leaves VBUS on; pull power.
+9. **netifd will steal the radio.** A default image carries a `wifi-device` with no `path`
+   plus a `mode=ap` interface (`default_radio0`, SSID `ImmortalWrt`). netifd binds that to any
+   unclaimed phy — including this dongle — so the card turns into an AP bridged into `br-lan`
+   and the bring-up script waits forever for an interface that netifd already renamed
+   (`phy1-ap0`). Symptom: works sometimes, depending on who wins the race at boot.
+   Fix: give the card its own path-matched `wifi-device` with `disabled=1` and delete the AP
+   interface hanging off it (`install-aic-tp.sh` step 5 does this).
+
+10. **Interrupted bring-up can take the whole board down, silently.** Repeatedly aborting the
+    firmware download (reboot mid-transfer, unplug mid-probe) ended several times in a hard reset
+    with **no oops and no panic on the console** — `bootlog` classifies it as `BOOT DIRTY`, and
+    `ubus call system watchdog` shows procd holding the hardware watchdog
+    (`timeout 30, frequency 5, magicclose false`), which is what fires. The upstream driver README
+    warns that ARMv7 32-bit boards may hang during firmware download; this matches. So: keep a
+    serial console attached, keep a reboot forensics tool that distinguishes clean from dirty
+    boots, and do not debug this driver over a link that dies every time you touch it — run it as
+    a *secondary* interface.
+
+11. **A device glob that survives a USB hub.** `for d in /sys/bus/usb/devices/?-?` matches `1-1`
+    but **not** `1-1.2`, so the moment the card sits behind a hub — which is precisely what you do
+    when you suspect the port cannot feed it — the script reports "card not on the bus". Use `*-*`
+    and keep the `[ -f "$d/idVendor" ]` filter (it drops interface dirs such as `1-1:1.0`). The
+    `eject` fallback had `1-1*` hard-coded for the same reason.
+
+12. **`flock` is the only thing standing between three concurrent instances.** The hotplug fires
+    once for the ROM-MSC id and once for the WiFi id, and the init script adds a boot trigger. If
+    `flock` is missing, `flock -n 9` returns 127 and the `||` branch reads that as "lock held" — the
+    script exits **before it touches the driver**: no module, no phy, and the log claims another
+    instance is running. `aic-tp-up` now checks `command -v flock` and falls back to a `mkdir` lock.
+
+13. **Before you blame the driver for a silent reset, weigh the power supply.** A reset with no oops,
+    no panic and no console output at all — including one observed at `uptime 0.0`, i.e. inside early
+    kernel init where neither a module nor any userspace could possibly be involved — is electrical,
+    not software. On a single-5V-rail board (Cubieboard A10) the deaths clustered at 20–40 s of
+    uptime: the window where both attached dongles download firmware and switch their radios on.
+    Cheap discriminators, in order: boot with the dongle out; boot with it behind a **powered** hub;
+    count how many times per boot the interface is actually created (`renamed from wlan0`) — a count
+    of 1 means your own script is not hammering the device. Every brownout is also an unclean
+    unmount (`FAT-fs: Volume was not properly unmounted`), so move the log off `/tmp` while hunting
+    (`AIC_LOG=/root/aic-tp.log`) — a reset otherwise erases exactly what you needed to read.
+
+14. **BusyBox `sed` does not accept `\{0,1\}`** — it fails with `Invalid contents of {}` and
+    returns nothing, so a config reader written as
+    `sed -n 's/^OPT="\{0,1\}\(...\)"\{0,1}/\1/p'` silently yields an empty string and the script
+    quietly falls back to its built-in default (this sat in the hotplug handler for a long time,
+    which is why `AIC_IFNAME` never had any effect there). Read values as
+    `grep '^OPT=' f | head -1 | sed 's/^[^=]*=//; s/^"//; s/"$//'`.
 
 ---
 
@@ -190,21 +237,3 @@ The Wi-Fi key is **never stored in this repo or in the scripts**: at run time it
 * **Firmware is not included and not redistributed.** It is fetched by
   `scripts/fetch-firmware.sh` from the upstream repository and checksum-verified;
   its own redistribution terms are Aicsemi's.
-
-9. **netifd will steal the radio.** A default image carries a `wifi-device` with no `path`
-   plus a `mode=ap` interface (`default_radio0`, SSID `ImmortalWrt`). netifd binds that to any
-   unclaimed phy — including this dongle — so the card turns into an AP bridged into `br-lan`
-   and the bring-up script waits forever for an interface that netifd already renamed
-   (`phy1-ap0`). Symptom: works sometimes, depending on who wins the race at boot.
-   Fix: give the card its own path-matched `wifi-device` with `disabled=1` and delete the AP
-   interface hanging off it (`install-aic-tp.sh` step 5 does this).
-
-10. **Interrupted bring-up can take the whole board down, silently.** Repeatedly aborting the
-    firmware download (reboot mid-transfer, unplug mid-probe) ended several times in a hard reset
-    with **no oops and no panic on the console** — `bootlog` classifies it as `BOOT DIRTY`, and
-    `ubus call system watchdog` shows procd holding the hardware watchdog
-    (`timeout 30, frequency 5, magicclose false`), which is what fires. The upstream driver README
-    warns that ARMv7 32-bit boards may hang during firmware download; this matches. So: keep a
-    serial console attached, keep a reboot forensics tool that distinguishes clean from dirty
-    boots, and do not debug this driver over a link that dies every time you touch it — run it as
-    a *secondary* interface.

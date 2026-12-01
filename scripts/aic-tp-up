@@ -8,8 +8,20 @@
 #
 # Config: /etc/aic-tp/config   (see etc/aic-tp.conf in this repo)
 # Log:    /tmp/aic-tp.log
-LOG=/tmp/aic-tp.log
+# BusyBox 的 sed 不接受 \{0,1\}（报 Invalid contents of {}），用它会静默拿到空值。
+read_conf() {
+  [ -f /etc/aic-tp/config ] || return 0
+  grep "^$1=" /etc/aic-tp/config 2>/dev/null | head -1 | sed 's/^[^=]*=//; s/^"//; s/"$//'
+}
+# 默认写 /tmp；要事后取证（硬复位会清掉 /tmp）就在 config 里设
+#   AIC_LOG="/root/aic-tp.log"
+LOG=$(read_conf AIC_LOG)
+[ -n "$LOG" ] || LOG=/tmp/aic-tp.log
 exec >>"$LOG" 2>&1
+# 落在 overlay 上时要自己限量，别写爆
+if [ "$(stat -c%s "$LOG" 2>/dev/null || echo 0)" -gt 262144 ]; then
+  tail -c 131072 "$LOG" > "$LOG.t" && mv "$LOG.t" "$LOG"
+fi
 echo "════ $(date '+%F %T') aic-tp-up ════"
 
 CONF=/etc/aic-tp/config
@@ -21,14 +33,22 @@ AIC_DRIVER_DIR=/usr/lib/aic-tp; AIC_SCAN_KICK=1; AIC_FW_DIR=/lib/firmware; AIC_D
 RUN=/var/run/aic-tp
 IF="$AIC_IFNAME"
 
-# 一次只跑一个实例（hotplug 会被 MSC 态和 WiFi 态各触发一次）
-exec 9>/tmp/aic-tp.lock
-flock -n 9 || { echo "  另一实例在跑，跳过"; exit 0; }
+# 一次只跑一个实例（hotplug 会被 MSC 态和 WiFi 态各触发一次，外加 init 兜底 = 最多 3 个）
+# 注意：flock 不存在时 rc=127，会被下面当成“锁被占住”而静默退出 —— 必须先确认它存在，
+# 否则整台机器看起来“驱动加载了却什么都没有”。
+if command -v flock >/dev/null 2>&1; then
+  exec 9>/tmp/aic-tp.lock
+  flock -n 9 || { echo "  另一实例在跑，跳过"; exit 0; }
+elif ! mkdir /tmp/aic-tp.lockdir 2>/dev/null; then
+  echo "  另一实例在跑，跳过（mkdir 锁）"; exit 0
+fi
 
 [ -e "/sys/class/net/$IF" ] && { echo "  $IF 已存在，无需处理"; exit 0; }
 
 find_dev() {
-  for d in /sys/bus/usb/devices/?-?; do
+  # 必须是 *-*，不能是 ?-? ：卡插在 USB hub 后面时设备名是 1-1.2 这种三段式，
+  # ?-? 只能匹配 1-1，会“卡明明在却报不在总线上”。[ -f idVendor ] 顺带滤掉 1-1:1.0 接口目录。
+  for d in /sys/bus/usb/devices/*-*; do
     [ -f "$d/idVendor" ] || continue
     vp="$(cat "$d/idVendor" 2>/dev/null):$(cat "$d/idProduct" 2>/dev/null)"
     case "$vp" in a69c:*|2357:*) echo "$d"; return ;; esac
@@ -48,7 +68,9 @@ case "$(cur "$D")" in
       usbmode -c /tmp/aic-tp.json -s >/dev/null 2>&1
     elif command -v eject >/dev/null 2>&1; then
       # 退而求其次：SCSI eject 也能触发切换（但别对 ROM-MSC 做 unbind/rmmod usb-storage）
-      eject "$(readlink -f /sys/bus/usb/devices/1-1*/block/sd* 2>/dev/null | head -1 | xargs basename 2>/dev/null)" >/dev/null 2>&1
+      # 同样不能写死 1-1（hub 后面是 1-1.2）；路径为空时不要 eject ""
+      sd=$(ls -d /sys/bus/usb/devices/*-*/block/sd* 2>/dev/null | head -1)
+      [ -n "$sd" ] && eject "${sd##*/}" >/dev/null 2>&1
     else
       echo "  ❌ 需要 usbmode 或 eject 来切模式"
       exit 1
@@ -179,7 +201,9 @@ mkdir -p "$RUN"
 echo "  配置生成（凭据 ${#PASS} 字符）"
 
 # ── 5) wpa_supplicant ────────────────────────────────────────────────────
-kill "$(cat "$RUN/$IF.pid" 2>/dev/null)" 2>/dev/null
+# kill "" 会打出 usage 噪音，也可能误伤 —— 先确认拿到 pid
+killing() { p=$(cat "$1" 2>/dev/null); [ -n "$p" ] && kill "$p" 2>/dev/null; wait 2>/dev/null; }
+killing "$RUN/$IF.pid"
 # 这颗驱动加载后的第一次 scan 会挂住（wpa 永远停在 SCANNING），先踢一次
 [ "$AIC_SCAN_KICK" = "1" ] && iw dev "$IF" scan >/dev/null 2>&1
 wpa_supplicant -i "$IF" -c "$RUN/$IF.conf" -P "$RUN/$IF.pid" -B
@@ -194,7 +218,7 @@ ST=$(wpa_cli -p "$RUN" -i "$IF" status 2>/dev/null | grep -E "^wpa_state=|^key_m
 echo "  wpa: ${ST:-无响应}"
 
 # ── 6) DHCP：只要地址，不碰路由与 DNS ────────────────────────────────────
-kill "$(cat "$RUN/udhcpc-$IF.pid" 2>/dev/null)" 2>/dev/null
+killing "$RUN/udhcpc-$IF.pid"
 udhcpc -i "$IF" -s /usr/share/aic-tp/dhcp-only.sh -p "$RUN/udhcpc-$IF.pid" -t 12 -T 5 -b
 IP=""
 i=0
