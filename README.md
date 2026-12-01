@@ -120,7 +120,9 @@ The Wi-Fi key is **never stored in this repo or in the scripts**: at run time it
    firmware generation), followed by `-EPIPE` / `can't set config #1, error -110`.
    **You must unplug/replug between experiments** — otherwise you are observing a corpse.
    `scripts/aic-probe-watch.sh` implements the "wait for a fresh insertion, probe exactly once"
-   discipline that made this diagnosable.
+   discipline that made this diagnosable. A quick re-seat is *not* enough: what recovered the
+   card in practice was leaving it out of the port for ~30 s. A reboot never recovers it either,
+   because VBUS stays on.
 2. **No WPA3-SAE.** This driver uses `cfg80211_connect` (the 4-way handshake happens in
    firmware), so user-space SAE is impossible. The symptom is misleading:
    `CTRL-EVENT-ASSOC-REJECT bssid=00:00:00:00:00:00 status_code=1` — a *local* rejection,
@@ -196,3 +198,13 @@ The Wi-Fi key is **never stored in this repo or in the scripts**: at run time it
    (`phy1-ap0`). Symptom: works sometimes, depending on who wins the race at boot.
    Fix: give the card its own path-matched `wifi-device` with `disabled=1` and delete the AP
    interface hanging off it (`install-aic-tp.sh` step 5 does this).
+
+10. **Interrupted bring-up can take the whole board down, silently.** Repeatedly aborting the
+    firmware download (reboot mid-transfer, unplug mid-probe) ended several times in a hard reset
+    with **no oops and no panic on the console** — `bootlog` classifies it as `BOOT DIRTY`, and
+    `ubus call system watchdog` shows procd holding the hardware watchdog
+    (`timeout 30, frequency 5, magicclose false`), which is what fires. The upstream driver README
+    warns that ARMv7 32-bit boards may hang during firmware download; this matches. So: keep a
+    serial console attached, keep a reboot forensics tool that distinguishes clean from dirty
+    boots, and do not debug this driver over a link that dies every time you touch it — run it as
+    a *secondary* interface.
