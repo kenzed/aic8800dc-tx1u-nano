@@ -56,6 +56,10 @@ jobs:
         run: |
           cd "$SDKPATH"
           cp -r "$GITHUB_WORKSPACE/package/kernel/aic8800tp" package/kernel/
+          # SDK 包内不带 .config（它是第一次 make 时生成的），没有 tty 时会直接
+          # 掉进 menuconfig 然后 "Error opening terminal: unknown" 死掉。
+          # 先拷包再 defconfig，让包自己的默认值进得了 .config。
+          make defconfig
           make package/kernel/aic8800tp/download package/kernel/aic8800tp/compile -j"$(nproc)"
 
       - name: collect artifacts
