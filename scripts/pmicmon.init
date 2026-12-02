@@ -1,0 +1,15 @@
+#!/bin/sh /etc/rc.common
+# 让"电压表"熬过死机：开机自动 insmod + 起采样器。
+# 意义：硬断电后 overlay 会被 f2fs 回滚吃掉，若采样器不在开机就起来，
+# 第一次死机之后的所有事件都是瞎的。
+START=99
+
+start() {
+	[ -d /sys/bus/iio/devices/iio:device0 ] || insmod /root/axp20x_adc.ko 2>/dev/null
+	echo "PMICMON up" > /dev/console 2>/dev/null
+	setsid /bin/sh /root/pmic-poll.sh >/dev/null 2>&1 &
+}
+
+stop() {
+	pkill -f pmic-poll.sh 2>/dev/null
+}

@@ -1,0 +1,21 @@
+#!/bin/sh
+# /etc/hotplug.d/net/26-txlimit —— 把 RTL8188CUS 的发射功率钉在 10 dBm。
+#
+# 为什么需要它（实测，别再"优化"掉）：
+#   AP 信标的 Power Constraint 允许到 30 dBm，驱动实际按 20 dBm 发。
+#   浏览器经 WiFi 访问 LuCI 时，射频突发叠上 TLS 握手的 CPU 突发，
+#   实测 17 秒后整机掉电（串口断流 2 分 22 秒）。
+#   钉到 10 dBm 后同样的点击强度（峰值电流 511 mA、电压跌到 3.74 V）连点十几次不死。
+#   决定生死的是 di/dt 而不是电流幅值 —— 限功率前峰值只有 344 mA 反而死了。
+#
+# 只匹配 phy0-*（RTL8188CUS 的接口名）。AIC 的接口是 aic0，不受影响。
+[ "$ACTION" = add ] || [ "$ACTION" = register ] || exit 0
+
+case "$INTERFACE" in
+phy0-*)
+	phy=$(iw dev "$INTERFACE" info 2>/dev/null | awk '/wiphy / { print $2 }')
+	[ -n "$phy" ] || exit 0
+	iw phy "$phy" set txpower fixed 1000 2>/dev/null
+	;;
+esac
+exit 0

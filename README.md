@@ -362,3 +362,14 @@ The Wi-Fi key is **never stored in this repo or in the scripts**: at run time it
 * **Firmware is not included and not redistributed.** It is fetched by
   `scripts/fetch-firmware.sh` from the upstream repository and checksum-verified;
   its own redistribution terms are Aicsemi's.
+
+25. **射频发射功率能直接杀板子**：AP 允许 RTL 用到 30 dBm、驱动按 20 dBm 发。浏览器经 WiFi 打开 LuCI
+    （射频突发 + TLS 握手的 CPU 突发）实测 **17 秒后整机掉电**；`iw phy phy0 set txpower fixed 1000` 钉到
+    10 dBm 后，同样的点击（峰值电流反而更高，511 vs 344 mA、电压跌到 3.74 V）连点十几次不死。
+    **决定生死的是 di/dt，不是电流幅值。** 已固化为 `/etc/hotplug.d/net/26-txlimit`。
+26. **别把某个 ADC 读数当"死亡阈值"**：曾记录死前 3991 mV，后来在 3740 mV 存活。15 Hz 采样 + AXP209 ADC
+    积分看不到真实谷底，只能用趋势和"是否断流"。
+27. **仪表自己会改变被测系统**：本次同时跑了 3 个采样器实例（其中一个是 `sleep 0.04` 不生效造成的空转循环），
+    串口叠加 103 Hz、loadavg 2.5，把空闲电压从 4.68 V 拖到 4.38 V —— 深跌落里混着我自己的贡献。
+    采样器必须**单实例**（pidfile 守卫）、且**用内建 `read` 代替 fork `cat`**。
+    同理，"空闲时段"要先确认没人操作：我曾把"用户正在点 LuCI"误记成 `idle`，差点得出反了的结论。
