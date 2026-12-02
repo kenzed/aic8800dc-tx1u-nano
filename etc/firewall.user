@@ -1,0 +1,51 @@
+#
+# /etc/firewall.user —— 由 /etc/config/firewall 里的 config include 段执行
+# （fw4 不再默认执行本文件），每次 fw4 start/reload/restart 都会跑一遍，
+# 所以这里必须幂等。
+#
+# aic-tp：aic0 是 scripts/aic-tp-up 直接拉起来的接口，不是 netifd 接口，因此不属于
+# 任何 fw4 zone —— nft list chain inet fw4 input 里只有 br-lan 和 phy0-sta0 两条 jump。
+# 于是 input 落到全局默认（firewall.@defaults[0].input='REJECT'），
+# dropbear(0.0.0.0:22) 与 uhttpd(0.0.0.0:443) 虽然在所有接口上监听，从 aic0 一侧
+# 却完全不可达（连 ICMP echo 都被拒，这不是 AP 客户端隔离）。
+#
+# 只放管理端口，不建 zone：建 zone 意味着把 aic0 交给 netifd 管，
+# 与"脚本自己拉起、只要地址、不参与 forward"的设计冲突。
+#
+# 实测两个坑：
+#   1) nft 的 comment 必须写在 verdict 之后，写在 accept 前面会 syntax error；
+#   2) iifname 指向当前还不存在的接口也能装规则（rc=0），所以开机时 aic0 尚未
+#      出现无所谓，不需要等接口的钩子。
+
+LOG=/tmp/firewall-user.log
+
+aic_mgmt_install() {
+	local h
+
+	if ! nft list chain inet fw4 input >/dev/null 2>&1; then
+		echo "$(date) inet fw4 input 不存在，跳过" >> "$LOG"
+		return 0
+	fi
+
+	# 幂等：清掉上一次装的（重复 reload 不应该堆积规则）
+	for h in $(nft -a list chain inet fw4 input 2>/dev/null |
+			sed -n 's/.*comment "aic-tp: aic0 mgmt".*# handle \([0-9][0-9]*\)$/\1/p'); do
+		nft delete rule inet fw4 input handle "$h" 2>/dev/null
+	done
+
+	nft insert rule inet fw4 input iifname "aic0" tcp dport 22 \
+		accept comment '"aic-tp: aic0 mgmt"' 2>>"$LOG" ||
+		echo "$(date) 装 22 失败" >> "$LOG"
+	nft insert rule inet fw4 input iifname "aic0" tcp dport 443 \
+		accept comment '"aic-tp: aic0 mgmt"' 2>>"$LOG" ||
+		echo "$(date) 装 443 失败" >> "$LOG"
+
+	# 想在 aic0 一侧 ping 通板子，就放开下面这行（默认不开）：
+	#nft insert rule inet fw4 input iifname "aic0" icmp type echo-request \
+	#	accept comment '"aic-tp: aic0 mgmt"'
+
+	return 0
+}
+
+aic_mgmt_install
+echo "$(date) aic0 管理入口已装" >> "$LOG"

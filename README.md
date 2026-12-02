@@ -274,6 +274,49 @@ The Wi-Fi key is **never stored in this repo or in the scripts**: at run time it
   this package is actually built and on-target verified. The job is kept so that a future SDK
   that does ship them is noticed immediately.
 
+20. **`aic0` is not a netifd interface, so it belongs to no firewall zone — and the global
+    default is REJECT.** `dropbear` listens on `0.0.0.0:22` and `uhttpd` on `0.0.0.0:443`, yet
+    from the `aic0` side everything (SSH, HTTPS, even ICMP echo) is refused, because
+    `nft list chain inet fw4 input` only jumps for interfaces fw4 knows:
+
+    ```
+    iifname "br-lan"    jump input_lan
+    iifname "phy0-sta0" jump input_wan     # ← no aic0 line at all
+    ```
+
+    with `firewall.@defaults[0].input='REJECT'`. Do not blame AP client isolation for an
+    unreachable IP on `aic0`; check for the missing `iifname` line first. Opening only the
+    management ports is done with `etc/firewall.user` (kept out of the zone model on purpose —
+    a zone would mean handing `aic0` to netifd, which this project deliberately does not).
+
+21. **fw4 does not run `/etc/firewall.user` unless you ask three times.** Not since fw4: the
+    file needs a `config include` section in `/etc/config/firewall`, *and* `option type
+    'script'`, *and* `option fw4_compatible '1'`. Missing any one of them the include is
+    silently skipped, with only a one-line note in fw4's output:
+
+    ```
+    [!] Section @include[0] is not marked as compatible with fw4, ignoring section
+    [!] Section @include[0] requires 'option fw4_compatible 1' to be considered compatible
+    [!] Section @include[0] option 'reload' is not supported by fw4
+    ```
+
+    `option reload` is *not* supported in this fw4 — drop it. Make the script idempotent,
+    because it runs on every firewall start/reload/restart; verify by counting the rules after
+    two restarts rather than after one.
+
+22. **Three `nft` CLI traps on this image.** (a) `comment` must come *after* the verdict —
+    `... comment "x" accept` is a syntax error. (b) The CLI re-parses its argv joined by
+    spaces, so shell quotes vanish: write `comment '"text"'` (or use `nft -f -`). (c) A rule
+    whose `iifname` names an interface that does not exist yet loads fine (`rc=0`) and starts
+    matching as soon as the interface appears — so a boot-time firewall snippet does *not* need
+    to wait for the interface, which is the only reason this ordering question was worth testing.
+
+23. **LuCI answers HTTP 403 *with a fully rendered login page* when you are not authenticated.**
+    That is normal. `curl -o /dev/null -w '%{http_code}'` therefore reports 403 for a perfectly
+    healthy LuCI; look at the body (`name="luci_password"`) before concluding anything is broken.
+    (A `lua_prefix` pointing at a nonexistent `/usr/lib/lua/luci/sgi/uhttpd.lua` next to the real
+    `ucode_prefix` is untidy and worth deleting, but it is not what causes the 403.)
+
 ---
 
 ## Limitations
