@@ -19,6 +19,46 @@
 
 LOG=/tmp/firewall-user.log
 
+# 读 aic-tp 自己的配置：是否已经"由 AIC 当家"（AIC_UPLINK=1）以及接口名。
+# 不用 . 执行整份文件，避免把 AIC_LOG 之类带进 fw4 的执行环境。
+aic_conf() {
+	grep "^$1=" /etc/aic-tp/config 2>/dev/null | head -1 | sed 's/^[^=]*=//; s/^"//; s/"$//'
+}
+AIC_IF=$(aic_conf AIC_IFNAME)
+[ -n "$AIC_IF" ] || AIC_IF=aic0
+AIC_UPLINK=$(aic_conf AIC_UPLINK)
+
+# 删掉带指定 comment 标签的规则（幂等：fw4 每次 reload 都会重跑本文件）
+aic_drop_tagged() { # $1=chain $2=tag
+	local h
+	for h in $(nft -a list chain inet fw4 "$1" 2>/dev/null |
+			sed -n "s/.*comment \"$2\".*# handle \([0-9][0-9]*\)\$/\1/p"); do
+		nft delete rule inet fw4 "$1" handle "$h" 2>/dev/null
+	done
+}
+
+# uplink 模式：aic0 不在任何 fw4 zone 里（把它交给 netifd 建 zone 会和"脚本自己拉起"
+# 的设计冲突），所以转发和 NAT 手工补。RTL 拔掉后 lan→外网就靠这两条，否则
+# br-lan 下的机器全断（fw4 的 forward 基链默认是 REJECT）。
+aic_uplink_install() {
+	[ "$AIC_UPLINK" = 1 ] || return 0
+	aic_drop_tagged forward "aic-tp: aic0 uplink"
+	aic_drop_tagged srcnat "aic-tp: aic0 uplink"
+
+	nft insert rule inet fw4 forward iifname "br-lan" oifname "$AIC_IF" ct state new \
+		accept comment '"aic-tp: aic0 uplink"' 2>>"$LOG" ||
+		echo "$(date) 装 forward(lan→$AIC_IF) 失败" >>"$LOG"
+	# 回程：iifname 是 $AIC_IF，它不属于任何 zone，zone jump 一条都匹配不上，
+	# 会掉到基链默认 REJECT —— 没有这条就是"能出去回不来"，表现为全网不通。
+	nft insert rule inet fw4 forward iifname "$AIC_IF" oifname "br-lan" ct state established,related \
+		accept comment '"aic-tp: aic0 uplink"' 2>>"$LOG" ||
+		echo "$(date) 装 forward(回程) 失败" >>"$LOG"
+	nft add rule inet fw4 srcnat oifname "$AIC_IF" masquerade \
+		comment '"aic-tp: aic0 uplink"' 2>>"$LOG" ||
+		echo "$(date) 装 masquerade 失败" >>"$LOG"
+	return 0
+}
+
 aic_mgmt_install() {
 	local h
 
@@ -51,4 +91,5 @@ aic_mgmt_install() {
 }
 
 aic_mgmt_install
-echo "$(date) aic0 管理入口已装" >> "$LOG"
+aic_uplink_install
+echo "$(date) aic0 管理入口已装（uplink=${AIC_UPLINK:-0} if=$AIC_IF）" >> "$LOG"

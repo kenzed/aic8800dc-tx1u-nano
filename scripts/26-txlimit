@@ -11,12 +11,19 @@
 # 只匹配 phy0-*（RTL8188CUS 的接口名）。AIC 的接口是 aic0，不受影响。
 [ "$ACTION" = add ] || [ "$ACTION" = register ] || exit 0
 
+# 按 sysfs 路径排除 AIC 本体，而不是只认 "phy0-*"：RTL 拔掉后 phy 会重新编号
+# （AIC 现在叫 phy1，RTL 一走它就可能变成 phy0），只认接口名前缀会误伤。
+AIC_USB_PATH="1c14000.usb"
+
 case "$INTERFACE" in
-phy0-*)
+phy[0-9]*-*)
 	# 注意：iw 输出是 "wiphy 0"，取到的是数字，必须自己补 phy 前缀。
 	# （上一版写成 iw phy "$phy" → 等价于 iw phy 0 → 静默失败，15 dBm 照样发。）
 	n=$(iw dev "$INTERFACE" info 2>/dev/null | awk '/wiphy / { print $2 }')
 	[ -n "$n" ] || exit 0
+	case "$(readlink -f "/sys/class/ieee80211/phy$n/device" 2>/dev/null)" in
+	*"$AIC_USB_PATH"*) exit 0 ;;   # AIC 本体，不限制
+	esac
 	iw phy "phy$n" set txpower fixed 1000 || logger -t txlimit "设定失败 phy$n"
 	;;
 esac

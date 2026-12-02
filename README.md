@@ -381,3 +381,22 @@ The Wi-Fi key is **never stored in this repo or in the scripts**: at run time it
     （`grep -v " S [0-9]+ …"` 不锚定会把带提示符的输出一起吞掉，看着像"命令没反应"）；
     可靠做法是让输出自带标记：`cmd 2>&1 | sed "s/^/>>/"`，再 `grep ">>"`。
     (b) 控制台可能被 getty 登出，喂命令前要先确认在 shell 里（`tools/ser-exec.sh` 已处理）。
+
+## 让 AIC 当唯一上联（拔掉另一张无线网卡之前先做这个）
+
+默认 `AIC_UPLINK=0`：aic0 只拿地址，绝不装默认路由、不写 DNS —— 它是"第二张网卡"。
+要让它当家，跑 `scripts/migrate-to-uplink.sh`（幂等），它会：
+
+1. 打开 `AIC_UPLINK=1`（`/etc/aic-tp/config`）；
+2. `dhcp-only.sh` 改为**同时读配置文件**，在 bound/renew 时装默认路由（`AIC_METRIC`）
+   并把 DHCP 下发的 DNS 写进 `/tmp/resolv.conf.d/resolv.conf.auto` 后 SIGHUP dnsmasq；
+3. `etc/firewall.user` 补 3 条：lan→aic0 转发、**aic0→lan 回程 established**、`masquerade`
+   （aic0 不在任何 fw4 zone，回程那条缺了就"能出去回不来"，表现为全网不通）；
+4. 清掉与旧上联绑定的历史项：`network.lan.gateway`（metric 0 会踢掉 aic0 的默认路由）、
+   `network.lan.dns`（否则 netifd 一有事件就把我们写的上游覆盖掉）、RTL 的 radio/wifi-iface。
+
+**判活要分层，别只用一个探针。** 今天连续三次判错：
+`ping` 打不到没开 ICMP 的接口（≠ 死机）；`ping 114.114.114.114` 不通是因为这网络里 DNS 回
+fake-IP（198.18.0.0/15）说明有透明代理，它普遍**不响应外网 ICMP**，而 TCP 一切正常。
+可靠的判据是 `uclient-fetch http://captive.apple.com/hotspot-detect.txt`（68 字节）
++ `https://api.github.com`。整机生死只能看**串口采样还在不在刷新**。

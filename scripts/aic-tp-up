@@ -3,8 +3,11 @@
 #
 #   ROM-MSC → WiFi mode → unload vendor modules → insmod ours → rename → WPA → DHCP
 #
-# This interface is intentionally a SECONDARY interface: it receives an address and
+# This interface defaults to being a SECONDARY interface: it receives an address and
 # nothing else (no default route, no DNS) so it can never hijack your primary uplink.
+# Set AIC_UPLINK=1 in /etc/aic-tp/config when this card IS the uplink (no other WAN):
+# it then installs the default route (metric=$AIC_METRIC) and feeds the DHCP-provided
+# DNS to dnsmasq; firewall.user additionally masquerades out of $IF and forwards lan→$IF.
 #
 # Config: /etc/aic-tp/config   (see etc/aic-tp.conf in this repo)
 # Log:    /tmp/aic-tp.log
@@ -27,6 +30,7 @@ echo "════ $(date '+%F %T') aic-tp-up ════"
 CONF=/etc/aic-tp/config
 AIC_SSID=""; AIC_IFNAME="aic0"; AIC_KEY_SOURCE="uci"; AIC_KEY_FILE="/etc/aic-tp/psk"
 AIC_DRIVER_DIR=/usr/lib/aic-tp; AIC_SCAN_KICK=1; AIC_FW_DIR=/lib/firmware; AIC_DBG=1
+AIC_UPLINK=0; AIC_METRIC=100
 [ -f "$CONF" ] && . "$CONF"
 [ -n "$AIC_SSID" ] || { echo "  ❌ \$AIC_SSID 未设置（编辑 $CONF）"; exit 1; }
 
@@ -271,6 +275,14 @@ mkdir -p "$RUN"
 if wpa_cli -p "$RUN" -i "$IF" status 2>/dev/null | grep -q "wpa_state=COMPLETED" && \
    ip -4 addr show "$IF" 2>/dev/null | grep -q "inet "; then
   echo "  $IF 已连接且已寻址，phy 已看过，结束"
+  # uplink 模式下“有地址”不等于“有路由/DNS”：network reload 会清掉默认路由、重写
+  # resolv.conf.auto，dnsmasq 也可能刚重启过。用一次性续约补装。
+  # AIC_ASSERT=1 必不可少 —— BusyBox udhcpc 启动时总先广播一个 deconfig，不加这个
+  # 标记脚本就会 ip addr flush 把地址拆掉，链路瞬断（实测踩过）。
+  if [ "$AIC_UPLINK" = 1 ]; then
+    echo "  uplink：一次性续约补装默认路由 + DNS"
+    AIC_ASSERT=1 udhcpc -n -q -i "$IF" -s /usr/share/aic-tp/dhcp-only.sh 2>&1 | tail -2
+  fi
   exit 0
 fi
 
@@ -363,5 +375,13 @@ if [ -n "$IP" ]; then
     fi
   fi
   iw dev "$IF" link 2>/dev/null | head -3 | sed 's/^/    /'
+  if [ "$AIC_UPLINK" = 1 ]; then
+    if ip route show default 2>/dev/null | grep -q "dev $IF"; then
+      echo "  ✅ 默认路由在 $IF 上"
+    else
+      echo "  ⚠ uplink 模式但默认路由不在 $IF 上：$(ip route show default 2>/dev/null | head -1)"
+    fi
+    echo "  resolv.conf.auto: $(tr '\n' ' ' </tmp/resolv.conf.d/resolv.conf.auto 2>/dev/null)"
+  fi
 fi
 echo "════ 完成 $(date '+%T') ════"
