@@ -40,9 +40,12 @@ aic_mgmt_install() {
 		accept comment '"aic-tp: aic0 mgmt"' 2>>"$LOG" ||
 		echo "$(date) 装 443 失败" >> "$LOG"
 
-	# 想在 aic0 一侧 ping 通板子，就放开下面这行（默认不开）：
-	#nft insert rule inet fw4 input iifname "aic0" icmp type echo-request \
-	#	accept comment '"aic-tp: aic0 mgmt"'
+	# ICMP 开着。理由不是"方便"：不开的话 ping .226 永远 100% 丢包，
+	# 而 aic0 又是主要观察口 —— 本次排查因此两次把活着的板子判成"死了"。
+	# 判活本来就该用 serial 采样或 nc -z 22，但既然人一定会顺手 ping，就别留这个陷阱。
+	nft insert rule inet fw4 input iifname "aic0" icmp type echo-request \
+		accept comment '"aic-tp: aic0 mgmt"' 2>>"$LOG" ||
+		echo "$(date) 装 icmp 失败" >> "$LOG"
 
 	return 0
 }
