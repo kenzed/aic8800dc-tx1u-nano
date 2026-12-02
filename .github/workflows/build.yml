@@ -94,7 +94,14 @@ jobs:
             echo CONFIG_WPA_MBO_SUPPORT=y
             echo CONFIG_PACKAGE_kmod-aic8800tp-usb=m
           } >> .config
+          # SDK 自带 tmp/.packageinfo（原始树的包扫描结果）。新放进来的 mac80211 只有在
+          # 扫描发生后才会有 make 规则，而它的包定义又挂在 CONFIG_PACKAGE_kmod-cfg80211 上
+          # （mac80211/Makefile:326），第一轮 defconfig 时那个值还没进 .config —— 扫不到。
+          # 所以跑两轮 defconfig，并把扫描结果打出来确认真的看见了。
           make defconfig
+          make defconfig
+          echo "--- .packageinfo 里的 mac80211 ---"
+          grep -ac "mac80211" tmp/.packageinfo || echo "0  (扫描仍然看不见 mac80211)"
           echo "--- 选中状态 ---"
           grep -E "^CONFIG_(ALL_KMODS|PACKAGE_kmod-cfg80211|PACKAGE_wireless-regdb|PACKAGE_kmod-aic8800tp|DRIVER_11)" .config || true
           # 分两次 make：第一次先把 mac80211（backports）prepare+stage 出
