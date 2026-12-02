@@ -64,8 +64,11 @@ jobs:
         run: |
           test -f patches/100-tp-link-2357-0147.patch || {
             echo "patch 不见了"; exit 1; }
-          grep -qE '2357[[:space:]]+0147' patches/100-tp-link-2357-0147.patch || {
-            echo "补丁里没有 2357 0147"; exit 1; }
+          # 补丁用宏定义写 ID（0x2357 / 0x0147），Makefile 的表用裸数字
+          grep -qE '0x2357' patches/100-tp-link-2357-0147.patch || {
+            echo "补丁里没有 0x2357"; exit 1; }
+          grep -qE '0x0*147' patches/100-tp-link-2357-0147.patch || {
+            echo "补丁里没有 0x0147"; exit 1; }
           grep -qE '2357[[:space:]]+0147' package/kernel/aic8800tp/Makefile || {
             echo "Makefile 的 ID 表里没有 2357 0147"; exit 1; }
 
