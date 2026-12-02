@@ -86,7 +86,7 @@ jobs:
           # 第二次编我们的模块。合成一次时 PKG_BUILD_DEPENDS 不会把 mac80211 拖进来
           # （日志：WARNING: has a build dependency on 'mac80211', which does not exist
           #  —— 因为它的包定义挂在 CONFIG_PACKAGE_kmod-cfg80211 上，见 mac80211/Makefile:326）。
-          make package/kernel/mac80211/compile -j"$(nproc)"
+          make package/kernel/mac80211/compile -j1 V=s
           make package/kernel/aic8800tp/download package/kernel/aic8800tp/compile -j"$(nproc)" V=sc
 
       - name: collect artifacts
