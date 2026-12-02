@@ -13,9 +13,11 @@
 
 case "$INTERFACE" in
 phy0-*)
-	phy=$(iw dev "$INTERFACE" info 2>/dev/null | awk '/wiphy / { print $2 }')
-	[ -n "$phy" ] || exit 0
-	iw phy "$phy" set txpower fixed 1000 2>/dev/null
+	# 注意：iw 输出是 "wiphy 0"，取到的是数字，必须自己补 phy 前缀。
+	# （上一版写成 iw phy "$phy" → 等价于 iw phy 0 → 静默失败，15 dBm 照样发。）
+	n=$(iw dev "$INTERFACE" info 2>/dev/null | awk '/wiphy / { print $2 }')
+	[ -n "$n" ] || exit 0
+	iw phy "phy$n" set txpower fixed 1000 || logger -t txlimit "设定失败 phy$n"
 	;;
 esac
 exit 0
