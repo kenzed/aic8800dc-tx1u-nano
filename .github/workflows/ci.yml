@@ -63,8 +63,9 @@ jobs:
       - name: nft rule syntax is the way this image parses it
         run: |
           # comment 必须写在 verdict 之后（写在 accept 前面是 syntax error）
-          if awk '/comment/ && /nft/ { i=index($0,"comment"); v=index($0,"accept");
-                   if (v==0 || v>i) { print FILENAME":"FNR": "$0; bad=1 } } END{exit bad}' \
+          if awk '/^[[:space:]]*#/ { next }
+                   /comment/ && /nft/ { i=index($0,"comment"); v=index($0,"accept");
+                     if (v==0 || v>i) { print FILENAME":"FNR": "$0; bad=1 } } END{exit bad}' \
                etc/firewall.user scripts/*; then
             echo "✓ comment 都在 verdict 之后"
           else
