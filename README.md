@@ -255,6 +255,25 @@ The Wi-Fi key is **never stored in this repo or in the scripts**: at run time it
     restarting its bring-up necessarily tears down the channel you are logged in through, and an
     ssh session that dies mid-script leaves the interface half-configured.
 
+## CI
+
+`.github/workflows/ci.yml` has two jobs:
+
+* **`sanity`** (must pass) — parses every script under `dash` *and* `busybox sh`, and enforces
+  the rules this board taught us so they cannot silently regress: no BusyBox-invalid `\{0,1\}`
+  regexes, no `timeout` (the image has no such applet), every long-lived daemon launched with
+  `9>&-` so it cannot inherit the `flock` fd, USB enumeration globs wide enough for hub paths,
+  the `2357 0147` id present in both the patch and the Makefile table, no firmware or `.ko`
+  binaries committed, and the upstream PR link alive.
+* **`kmod-sdk`** (`continue-on-error`) — tries to build the package against released
+  ImmortalWrt SDKs. It currently **cannot succeed, for a structural reason**: an official SDK
+  ships neither `package/kernel/mac80211` (its package scan does not even know `kmod-cfg80211`:
+  `WARNING: ... has a dependency on 'kmod-cfg80211', which does not exist`) nor the staged
+  `mac80211-backport/{autoconf.h,backport.h}` headers. An external mac80211 driver therefore
+  needs a full source tree (or a tree that first produces the backport headers) — which is how
+  this package is actually built and on-target verified. The job is kept so that a future SDK
+  that does ship them is noticed immediately.
+
 ---
 
 ## Limitations

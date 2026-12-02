@@ -1,0 +1,147 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  # 这个作业验证本仓库真正交付的东西：脚本语法、几条在这块板子上踩出来的硬性约束、
+  # ID 表补丁的内容，以及外部链接是否还活着。全部不需要 OpenWrt 构建系统，必须绿。
+  sanity:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: install a busybox-like shell
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y dash busybox
+
+      - name: scripts parse under dash and busybox ash
+        run: |
+          fail=0
+          for f in scripts/* etc/*; do
+            [ -f "$f" ] || continue
+            for sh in dash busybox; do
+              if [ "$sh" = busybox ]; then
+                busybox sh -n "$f" || { echo "FAIL(bash-ash) $f"; fail=1; }
+              else
+                dash -n "$f" || { echo "FAIL(dash) $f"; fail=1; }
+              fi
+            done
+          done
+          exit $fail
+
+      - name: target-image constraints are respected
+        run: |
+          # 这些都是在 ImmortalWrt 25.12 (BusyBox) 上真实踩到的，写进 CI 防止以后回退。
+          fail=0
+          # 1) BusyBox sed 不接受 \{0,1\}，会静默返回空（grep 报 Invalid contents of {}）
+          if grep -rn '{0,1}' scripts/ etc/; then
+            echo "FAIL: BusyBox sed 不支持 \\{0,1\\}"; fail=1
+          fi
+          # 2) 镜像里没有 timeout applet，可能挂死的命令必须自己后台 + kill
+          if grep -rnE '(^|[;&|[:space:]])timeout[[:space:]]+[0-9]' scripts/ etc/; then
+            echo "FAIL: 目标镜像没有 timeout applet"; fail=1
+          fi
+          # 3) flock 的 fd 9 会被守护进程继承并把锁持死，起常驻进程必须 9>&-
+          #    只看“命令在行首”的那些行，否则 killing "...udhcpc-...pid" 会误报
+          grep -hnE "^[[:space:]]*(wpa_supplicant|udhcpc|hostapd)[[:space:]]" scripts/aic-tp-up \
+            > /tmp/daemons || true
+          if grep -v '9>&-' /tmp/daemons | grep .; then
+            echo "FAIL: 上面这些常驻进程启动时没有关掉继承的锁 fd（9>&-）"; fail=1
+          fi
+          echo "检查过的守护进程启动行:"
+          cat /tmp/daemons
+          # 4) USB 设备枚举路径要能匹配 hub 下的 1-1.2 这种形式
+          if grep -rn '/sys/bus/usb/devices/?-?' scripts/; then
+            echo "FAIL: ?-? 匹配不到 hub 后面的 1-1.2，请用 *-*"; fail=1
+          fi
+          exit $fail
+
+      - name: id table patch carries the real device id
+        run: |
+          test -f patches/100-tp-link-2357-0147.patch || {
+            echo "patch 不见了"; exit 1; }
+          grep -qE '2357[[:space:]]+0147' patches/100-tp-link-2357-0147.patch || {
+            echo "补丁里没有 2357 0147"; exit 1; }
+          grep -qE '2357[[:space:]]+0147' package/kernel/aic8800tp/Makefile || {
+            echo "Makefile 的 ID 表里没有 2357 0147"; exit 1; }
+
+      - name: no firmware binaries or driver source are committed
+        run: |
+          if find . -path ./.git -prune -o \( -name '*.ko' -o -name '*.bin' -o -name '*.p7s' \) -print | grep .; then
+            echo "仓库里出现了固件/驱动二进制"; exit 1
+          fi
+
+      - name: external links still resolve
+        run: |
+          for u in \
+            "https://github.com/immortalwrt/immortalwrt/pull/2538" \
+            "https://downloads.immortalwrt.org/releases/" ; do
+            code=$(curl -s -o /dev/null -w '%{http_code}' -L --max-time 20 "$u" || echo err)
+            echo "$code $u"
+            case "$code" in 2*|3*) ;; *) echo "链接失效: $u"; exit 1;; esac
+          done
+
+  # ── best-effort：在官方 SDK 里编这个 kmod ─────────────────────────────────
+  # 目前是已知不可满足的：官方 ImmortalWrt SDK 既不含 package/kernel/mac80211
+  # （包扫描里连 kmod-cfg80211 都不存在，WARNING: ... which does not exist），
+  # 也不带 staging_dir/usr/include/mac80211-backport/{autoconf.h,backport.h}。
+  # 外部 mac80211 驱动（本项目就是）必须在完整源码树里编，或先在同一棵树里
+  # 产出 backport 头。本地就是这么验证过的：完整 ImmortalWrt 树 + 我们的包。
+  # 保留这个作业是为了哪天 SDK 改变行为时能立刻发现，所以 continue-on-error。
+  kmod-sdk:
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: sunxi/cortexa8
+          - target: armsr/armv8
+    env:
+      VER: 25.12.2
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: download SDK
+        run: |
+          t="${{ matrix.target }}"
+          url=$(curl -fsSL "https://downloads.immortalwrt.org/releases/$VER/targets/$t/" \
+            | grep -oE "immortalwrt-sdk-[0-9][^\"'<> ]*Linux-x86_64\.tar\.(zst|xz)" \
+            | sort -u | tail -1)
+          test -n "$url"
+          curl -fsSL -o sdk.tar "$url"
+          tar -xf sdk.tar
+          echo "SDKPATH=$PWD/$(ls -d immortalwrt-sdk-*/ | head -1)" >> "$GITHUB_ENV"
+
+      - name: install the package
+        run: |
+          cd "$SDKPATH"
+          cp -r "$GITHUB_WORKSPACE/package/kernel/aic8800tp" package/kernel/
+          {
+            echo CONFIG_ALL_KMODS=y
+            echo CONFIG_PACKAGE_kmod-cfg80211=m
+            echo CONFIG_PACKAGE_wireless-regdb=m
+            echo CONFIG_DRIVER_11N_SUPPORT=y
+            echo CONFIG_DRIVER_11AC_SUPPORT=y
+            echo CONFIG_DRIVER_11AX_SUPPORT=y
+            echo CONFIG_DRIVER_11BE_SUPPORT=y
+            echo CONFIG_PACKAGE_kmod-aic8800tp-usb=m
+          } >> .config
+          rm -f tmp/.packageinfo tmp/.config-package.in
+          make defconfig
+
+      - name: build
+        run: |
+          cd "$SDKPATH"
+          make package/kernel/aic8800tp/download package/kernel/aic8800tp/compile -j"$(nproc)" V=sc
+
+      - name: upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: kmod-aic8800tp-${{ matrix.target }}
+          path: ${{ env.SDKPATH }}/bin/packages/*/base/kmod-aic8800tp*.apk
+          if-no-files-found: ignore
