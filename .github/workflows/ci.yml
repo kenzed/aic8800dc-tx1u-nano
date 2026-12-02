@@ -69,8 +69,12 @@ jobs:
             echo "补丁里没有 0x2357"; exit 1; }
           grep -qE '0x0*147' patches/100-tp-link-2357-0147.patch || {
             echo "补丁里没有 0x0147"; exit 1; }
-          grep -qE '2357[[:space:]]+0147' package/kernel/aic8800tp/Makefile || {
-            echo "Makefile 的 ID 表里没有 2357 0147"; exit 1; }
+          # 真正的 USB ID 表在驱动源码里（补丁负责），Makefile 只在注释/TITLE 里标设备
+          grep -q 'USB_DEVICE_AND_INTERFACE_INFO(USB_VENDOR_ID_TP_LINK, USB_PRODUCT_ID_TP_0147' \
+            patches/100-tp-link-2357-0147.patch || {
+            echo "补丁没有把 ID 加进 usb_device_id 表"; exit 1; }
+          grep -qE '2357:0147' package/kernel/aic8800tp/Makefile || {
+            echo "Makefile 没说明这是 2357:0147 的补丁版"; exit 1; }
 
       - name: no firmware binaries or driver source are committed
         run: |
