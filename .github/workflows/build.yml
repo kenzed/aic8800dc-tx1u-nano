@@ -59,24 +59,23 @@ jobs:
           # SDK 包内不带 .config（它是第一次 make 时生成的），没有 tty 时会直接
           # 掉进 menuconfig 然后 "Error opening terminal: unknown" 死掉。
           # 先拷包再 defconfig，让包自己的默认值进得了 .config。
-          # 干净 SDK 的 defconfig 不开 11AC/11AX/11BE，mac80211 会直接拒绝构建
-          # （症状：make package/kernel/mac80211/compile 不到 0.1 秒就失败，无报错）。
-          if ! grep -q '^CONFIG_DRIVER_11AC_SUPPORT=y' .config; then
-            cat >> .config <<EOF
-          CONFIG_PACKAGE_mac80211=y
-          CONFIG_DRIVER_11N_SUPPORT=y
-          CONFIG_DRIVER_11AC_SUPPORT=y
-          CONFIG_DRIVER_11AX_SUPPORT=y
-          CONFIG_DRIVER_11BE_SUPPORT=y
-          CONFIG_WPA_MBO_SUPPORT=y
-          EOF
-          fi
+          # OpenWrt 只为“已选中”的包生成 make 规则（tmp/.packageinfo），所以干净 SDK
+          # 里既没有 mac80211 的 backport 头（表现为 backport/autoconf.h: No such file），
+          # 也不能 make package/kernel/mac80211/compile（No rule to make target）。
+          # 正确做法：选中我们自己的包，让 +kmod-cfg80211 依赖链自己把 mac80211 拉起来。
+          {
+            echo CONFIG_PACKAGE_kmod-aic8800tp-usb=m
+            echo CONFIG_PACKAGE_mac80211=y
+            echo CONFIG_DRIVER_11N_SUPPORT=y
+            echo CONFIG_DRIVER_11AC_SUPPORT=y
+            echo CONFIG_DRIVER_11AX_SUPPORT=y
+            echo CONFIG_DRIVER_11BE_SUPPORT=y
+            echo CONFIG_WPA_MBO_SUPPORT=y
+          } >> .config
           make defconfig
-          # 外部驱动要用 mac80211 的 backport 头文件（NOSTDINC_FLAGS 里的
-          # -include backport/autoconf.h）。干净 SDK 里 staging 还没装它，
-          # PKG_BUILD_DEPENDS 在单独 make package/.../compile 时不保证顺序，先显式编。
-          make package/kernel/mac80211/compile -j1 V=s
-          make package/kernel/aic8800tp/download package/kernel/aic8800tp/compile -j"$(nproc)" 
+          echo "--- 选中状态 ---"
+          grep -E "^CONFIG_(PACKAGE_mac80211|PACKAGE_kmod-aic8800tp|DRIVER_11)" .config || true
+          make package/kernel/aic8800tp/download package/kernel/aic8800tp/compile -j"$(nproc)" V=sc
 
       - name: collect artifacts
         run: |
