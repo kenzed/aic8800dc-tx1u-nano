@@ -413,3 +413,54 @@ reboot
 - 路由器上给 `<MAC>` 做 DHCP 静态绑定（当前 `.236`），给 `<MAC>` 绑 `.227`。
 - 这颗卡支持 11ax（HE-MCS9 / 229.4 M），主链路 RTL8188CUS 只是 11n；要提速可以以后把 WAN 换到 `aic0`——
   但**先确认 AIC 驱动长期稳定性**（毕竟它是第三方维护的 6.4.3.0-patched）。
+
+---
+
+## 补充：端口复位的正确顺序，以及"复位不打 rmmod"如何精确复现 `err_lmac_reqs`
+
+在板子上反复做恢复实验时发现一条很实在的因果关系：
+
+```
+rmmod aic8800_fdrv aic_load_fw          # ← 必须先卸
+echo 0 > /sys/bus/usb/devices/1-1/authorized
+sleep 3
+echo 1 > /sys/bus/usb/devices/1-1/authorized
+```
+
+* **按上面顺序做**：芯片重新枚举为 `2357:0147 / Product: AIC8800DC`，probe 从头跑，`wlan0` 重新
+  建出来。实测 4 次全部恢复。
+* **不 rmmod 直接拨 authorized**：驱动在一条已经死掉的 bus 上继续发消息，重新枚举后 probe 走到
+  lmac 初始化就撞墙，日志顺序非常固定：
+
+  ```
+  AICWFDBG(LOGERROR) rwnx_send_msg bus is down
+  cmd_mgr_queue cmd timed-out cmd_mgr->queue_sz:1
+  AICWFDBG(LOGERROR) 40200024 rd fail: -110
+  cmd queue crashed
+  AICWFDBG(LOGERROR) bin upload fail: 180000, err:-32
+  AICWFDBG(LOGERROR) err_lmac_reqs
+  AICWFDBG(LOGERROR) aicwf_rwnx_usb_platform_init err -1
+  aic8800_fdrv 1-1:1.0: probe failed with error -1
+  ```
+
+  也就是说 `err_lmac_reqs` 不一定是"固件与本芯片不兼容"，**也可能只是复位时序不对**。排查时请先
+  确认自己是按"先卸模块再复位端口"的顺序做的，再下固件兼容性的结论。
+
+## 补充：一个 `flock` fd 引发的"脚本再也不干活"
+
+拉起脚本用 `exec 9>/tmp/aic-tp.lock; flock -n 9` 防止三个触发源（ROM-MSC 的 add、切模式后的
+add、init 兜底）并发。但 **`wpa_supplicant -B` 与 `udhcpc -b` 继承了 fd 9**，于是锁被常驻进程永久
+持有：一次成功拉起之后，直到重启之前，任何触发都只会得到一句"另一实例在跑，跳过"。
+
+```
+$ for p in $(ls /proc | grep -E '^[0-9]+$'); do
+>   ls -l /proc/$p/fd/9 2>/dev/null | grep -q aic-tp.lock && echo "HOLDER $p $(cat /proc/$p/comm)"
+> done
+HOLDER 2639 wpa_supplicant
+HOLDER 3308 udhcpc
+```
+
+修法是给这两个 daemon 的启动命令加 `9>&-`（ash 下实测有效）。修完再扫 `/proc` 就是空的。
+顺带两条同样阴间的约束：这份镜像里**没有 `timeout` applet**，所以"踢一次 scan"必须自己
+后台 + 定时 kill（否则脚本被 scan 永久挂住）；以及 `iw dev` 在这颗驱动上可能**返回空 dump**
+（接口活着），所以接口识别不能只靠 netlink。

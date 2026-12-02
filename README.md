@@ -211,6 +211,50 @@ The Wi-Fi key is **never stored in this repo or in the scripts**: at run time it
     which is why `AIC_IFNAME` never had any effect there). Read values as
     `grep '^OPT=' f | head -1 | sed 's/^[^=]*=//; s/^"//; s/"$//'`.
 
+15. **A wedged chip does not come back when you re-load the driver — reset the USB port.**
+    After a hung scan or a failed probe the netdev disappears and `rmmod`+`insmod` will *not*
+    recreate it; a warm reboot does not help either, because `reboot` leaves VBUS on. What works
+    (4/4 on this board) is a real port reset:
+
+    ```sh
+    rmmod aic8800_fdrv aic_load_fw
+    echo 0 > /sys/bus/usb/devices/1-1/authorized; sleep 3
+    echo 1 > /sys/bus/usb/devices/1-1/authorized; sleep 8
+    ```
+
+    The chip re-enumerates (`Product: AIC8800DC`) and the probe runs from scratch. **Skip the
+    `rmmod` and you reproduce the famous failure on the next probe**:
+    `bin upload fail: 180000, err:-32` → `err_lmac_reqs` → `probe failed with error -1`. If even
+    the port reset fails, the chip needs a genuine power-off (tens of seconds), not a reboot.
+    `aic-tp-up` does this itself as a fallback before giving up.
+
+16. **Do not trust `iw dev` on this driver.** The nl80211 wiphy dump can return *nothing* while
+    the netdev is alive and associated, so interface discovery built on `iw dev` reports "no
+    interface was created" for an interface that is sitting right there. Discovery order that is
+    immune to this: `$IF` already exists → diff a `/sys/class/net` snapshot taken before we
+    `insmod` → only then `iw dev`.
+
+17. **This image has no `timeout` applet** (`command -v timeout` → not found). Anything that can
+    hang — above all the warm-up `iw dev <if> scan` this driver needs — must be backgrounded with
+    a hand-rolled killer subshell, **and** launched with `9>&-`, otherwise it also inherits the
+    lock fd (see next item's neighbour).
+
+18. **A `flock` fd is inherited by every child, including daemons.** The script guards against
+    three concurrent triggers with `exec 9>/tmp/aic-tp.lock; flock -n 9`, but `wpa_supplicant -B`
+    and `udhcpc -b` happily inherited fd 9 and kept the lock forever: after one successful
+    bring-up, every later trigger logged "another instance running" until reboot. Verified with a
+    `/proc/*/fd/9` scan (holders were `wpa_supplicant` and `udhcpc`), fixed with `9>&-`, re-verified
+    empty. Check inherited fds whenever a script "thinks" another instance is running.
+
+19. **Verify your deploys, and keep a path to the board that does not depend on the card under
+    test.** The single biggest time sink in this whole exercise was a `scp` whose output was sent
+    to `/dev/null`: the helper resolved the board over an interface that had already been
+    unplugged, so every push for hours had been silently failing while I "tested the new script".
+    md5 both sides. For the AIC8800DC specifically, debug it over a *second* radio (any cheap
+    8188CUS as a netifd-managed `sta` on a separate `wwan` network) or over the serial console —
+    restarting its bring-up necessarily tears down the channel you are logged in through, and an
+    ssh session that dies mid-script leaves the interface half-configured.
+
 ---
 
 ## Limitations
