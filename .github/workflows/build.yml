@@ -63,18 +63,24 @@ jobs:
           # 里既没有 mac80211 的 backport 头（表现为 backport/autoconf.h: No such file），
           # 也不能 make package/kernel/mac80211/compile（No rule to make target）。
           # 正确做法：选中我们自己的包，让 +kmod-cfg80211 依赖链自己把 mac80211 拉起来。
+          # 关键：mac80211 不是可选项（.config 里根本没有 CONFIG_PACKAGE_mac80211），
+          # 它由 kmod-cfg80211 隐式带出。干净 SDK 的 defconfig 不会选中任何无线 kmod，
+          # 于是 backport 头不会被 prepare（症状：backport/autoconf.h: No such file）。
+          # 下面这组就是本地那份能用的 .config 里的实际差异项。
           {
-            echo CONFIG_PACKAGE_kmod-aic8800tp-usb=m
-            echo CONFIG_PACKAGE_mac80211=y
+            echo CONFIG_ALL_KMODS=y
+            echo CONFIG_PACKAGE_kmod-cfg80211=m
+            echo CONFIG_PACKAGE_wireless-regdb=m
             echo CONFIG_DRIVER_11N_SUPPORT=y
             echo CONFIG_DRIVER_11AC_SUPPORT=y
             echo CONFIG_DRIVER_11AX_SUPPORT=y
             echo CONFIG_DRIVER_11BE_SUPPORT=y
             echo CONFIG_WPA_MBO_SUPPORT=y
+            echo CONFIG_PACKAGE_kmod-aic8800tp-usb=m
           } >> .config
           make defconfig
           echo "--- 选中状态 ---"
-          grep -E "^CONFIG_(PACKAGE_mac80211|PACKAGE_kmod-aic8800tp|DRIVER_11)" .config || true
+          grep -E "^CONFIG_(ALL_KMODS|PACKAGE_kmod-cfg80211|PACKAGE_wireless-regdb|PACKAGE_kmod-aic8800tp|DRIVER_11)" .config || true
           make package/kernel/aic8800tp/download package/kernel/aic8800tp/compile -j"$(nproc)" V=sc
 
       - name: collect artifacts
