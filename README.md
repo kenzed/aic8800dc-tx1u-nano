@@ -400,3 +400,8 @@ The Wi-Fi key is **never stored in this repo or in the scripts**: at run time it
 fake-IP（198.18.0.0/15）说明有透明代理，它普遍**不响应外网 ICMP**，而 TCP 一切正常。
 可靠的判据是 `uclient-fetch http://captive.apple.com/hotspot-detect.txt`（68 字节）
 + `https://api.github.com`。整机生死只能看**串口采样还在不在刷新**。
+30. **判断一次复位是不是掉电，看 AIC 卡开机枚举的 USB ID**：`a69c:5721`=掉过电（ROM 出厂态），
+    直接 `2357:0147`=只是 SoC 复位。这是本方案自带的免费掉电记录仪，比看电压读数可靠得多
+    ——实测有一次 ADC 只读到 4.48 V 却整机断电，因为塌陷快于 50 ms 采样间隔。
+31. `aic8800_fdrv.ko` **没有任何模块参数**（`modinfo | grep -c ^parm` = 0），所以 AIC 侧没有功率旋钮；
+    `iw phy set txpower` 能执行但读不回来。`iw phy X get txpower` 这条命令根本不存在（会打整页 usage）。
