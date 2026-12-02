@@ -26,6 +26,22 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: add the mac80211 package source
+        run: |
+          cd "$SDKPATH"
+          # 官方 SDK 不含 package/kernel/mac80211：包扫描里既没有 mac80211 也没有
+          # kmod-cfg80211（WARNING: ... which does not exist），于是外部无线驱动拿不到
+          # staging_dir/usr/include/mac80211-backport/{autoconf.h,backport.h}，
+          # 编我们的模块就报 backport/autoconf.h: No such file or directory。
+          # 用与 SDK 同一 tag 的包定义补上（sparse clone，只取这一个目录）。
+          if [ ! -d package/kernel/mac80211 ]; then
+            git clone --depth 1 --filter=blob:none --sparse -b "v$VER" \
+              https://github.com/immortalwrt/immortalwrt.git /tmp/iwsrc
+            git -C /tmp/iwsrc sparse-checkout set package/kernel/mac80211
+            cp -r /tmp/iwsrc/package/kernel/mac80211 package/kernel/
+          fi
+          ls package/kernel/ | tr "\n" " "
+
       - name: install build essentials
         run: |
           sudo apt-get update
@@ -86,7 +102,7 @@ jobs:
           # 第二次编我们的模块。合成一次时 PKG_BUILD_DEPENDS 不会把 mac80211 拖进来
           # （日志：WARNING: has a build dependency on 'mac80211', which does not exist
           #  —— 因为它的包定义挂在 CONFIG_PACKAGE_kmod-cfg80211 上，见 mac80211/Makefile:326）。
-          make package/kernel/mac80211/compile -j1 V=s
+          make package/kernel/mac80211/compile -j"$(nproc)" V=sc
           make package/kernel/aic8800tp/download package/kernel/aic8800tp/compile -j"$(nproc)" V=sc
 
       - name: collect artifacts
