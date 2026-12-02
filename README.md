@@ -317,6 +317,25 @@ The Wi-Fi key is **never stored in this repo or in the scripts**: at run time it
     (A `lua_prefix` pointing at a nonexistent `/usr/lib/lua/luci/sgi/uhttpd.lua` next to the real
     `ucode_prefix` is untidy and worth deleting, but it is not what causes the 403.)
 
+24. **"Accessing LuCI shuts the board down" was the power supply, and the AXP209 ADC proves it.**
+    The board dies *powered off* (needs a replug) with no oops, no `Call Trace`, no watchdog
+    reset and no `Power down` message. The MFD had already created the ADC sub-device
+    (`ls /sys/bus/i2c/devices/0-0034/` shows `axp20x-adc`), and the shipped kernel has
+    `CONFIG_IIO=y`, so one `insmod` of a self-built `axp20x_adc.ko` turns the PMIC into a
+    voltmeter (`scripts/build-axp20x-adc-kmod.sh`, `scripts/pmic-poll.sh`). Measured: **idle
+    ACIN = 4.41–4.49 V at ~200 mA** (≈2.8 Ω of source+path resistance; USB's floor is 4.75 V),
+    TLS + both cores + an 11 MB download together only reach 4115 mV and do *not* kill it —
+    and then a radio survey drops the rail 454 mV in 100 ms and the log stops dead:
+
+    ```
+    16:03:09 P 4445 226 2.39
+    16:03:09 P 3991 239 2.39      ← then silence, board powered off
+    ```
+
+    Current did not spike, the *rail* collapsed → PMIC shut down. General-purpose stress tests
+    will not convict a weak supply; the absolute voltage will. See
+    `docs/DIAGNOSIS.md`（判别"关机"是电源还是软件）for the full method.
+
 ---
 
 ## Limitations

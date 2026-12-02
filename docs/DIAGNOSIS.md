@@ -464,3 +464,103 @@ HOLDER 3308 udhcpc
 顺带两条同样阴间的约束：这份镜像里**没有 `timeout` applet**，所以"踢一次 scan"必须自己
 后台 + 定时 kill（否则脚本被 scan 永久挂住）；以及 `iw dev` 在这颗驱动上可能**返回空 dump**
 （接口活着），所以接口识别不能只靠 netlink。
+
+---
+
+## 判别"关机"是电源还是软件：把 AXP209 的 ADC 用起来（结论：是电源）
+
+### 症状
+
+板子会**整机断电**（不是重启）：必须重插电源才活。串口上没有任何 oops、`Call Trace`、
+watchdog 复位、`reboot: Power down`、thermal 提示 —— 也就是说内核连"我要死了"都没来得及说。
+之前一次抓到的最硬证据是采样写在**半行中间**被截断：
+
+```
+23:38:38 up=279.74 load=0.76 0.62 0.29 mem_free=943704 uh<截断>
+```
+
+用户报告"访问 uhttpd 就会关机"。听起来像是 LuCI 触发了驱动 bug。
+
+### 为什么之前量不到电压
+
+AXP209 挂在 i2c-0 上，`axp20x-i2c` 早就绑上了，但 `/sys/class/power_supply/` 和
+`/sys/bus/iio/devices/` 都是空的，看着像"没仪表"。关键线索在 MFD 目录下：
+
+```
+$ ls /sys/bus/i2c/devices/0-0034/
+axp20x-ac-power-supply  axp20x-adc  axp20x-gpio  axp20x-pek  axp20x-regulator
+```
+
+**子设备 `axp20x-adc` 已经建好了，只差驱动**。而 SDK 内核 `.config` 里 `CONFIG_IIO=y`
+（IIO 核心编译进内核，板上 `/proc/kallsyms` 能查到 `iio_device_register`），
+所以**只需编 `axp20x_adc.ko` 一个模块**，不用重编内核。步骤见
+`scripts/build-axp20x-adc-kmod.sh`（在官方 SDK 里用 `M=` 外部构建，注意别用
+`make M=drivers/iio`，那会把一堆不相干的 IIO 驱动拖进来编不过）。
+
+装好后：
+
+```
+$ insmod /root/axp20x_adc.ko
+$ ls /sys/bus/iio/devices/
+iio:device0
+```
+
+通道映射驱动源码里写死了（"acin_i is in_current0_raw and acin_v is in_voltage0_raw"），
+换算系数在 `axp20x_adc_scale_voltage()/axp20x_adc_scale_current()`：
+
+| 通道 | IIO 节点 | 系数 |
+|---|---|---|
+| ACIN 电压 | `in_voltage0_raw` | 1.7 mV/LSB |
+| ACIN 电流 | `in_current0_raw` | 0.625 mA/LSB |
+| VBUS 电压 | `in_voltage1_raw` | 1.7 mV/LSB |
+| VBUS 电流 | — | 0.375 mA/LSB |
+| 电池电压 | `in_voltage6_raw` | 1.1 mV/LSB |
+
+### 量到的东西
+
+`scripts/pmic-poll.sh` 以约 10 Hz 同时写 `/root/pmic.log`（overlay，定期 sync）和
+`/dev/console`（**瞬时掉电时唯一还来得及出去的通道**，主机侧串口日志会抓到）。
+
+空闲态：**ACIN 只有 4.41–4.49 V，约 200 mA**。5 V 供电、USB 规范下限是 4.75 V，
+200 mA 就掉 0.55 V 意味着**供电路径等效内阻约 2.8 Ω**（正常适配器+短线应 <0.2 Ω）。
+
+分级压力阶梯（每档 4–15 s）：
+
+| 阶段 | 最低 ACIN | 最大 ACIN 电流 |
+|---|---|---|
+| idle | 4263 mV | 401 mA |
+| TLS 握手 ×25（本地回环） | 4183 mV | 438 mA |
+| 两进程压满双核 | 4159 mV | 384 mA |
+| 经 RTL 从公网拉 ~11 MB | 4165 mV | 380 mA |
+| 三者同时 | **4115 mV** | 402 mA |
+
+**这一整轮都没死。** 也就是说"CPU+TLS+射频吞吐"这种一般性负载压不跨它 —— 触发条件不是
+"访问量"，而是**电流边沿**。改成逐条发 LuCI 会发的调用（每条一个 MARK，落盘后 sync），
+死在这里：
+
+```
+MARK q:iwinfo-rtl-info     rc=0     ← 最后落盘的成功记录
+（下一条正在跑：iwinfo phy0-sta0 survey —— 让射频去做扫描）
+```
+
+串口尾部（`docs/evidence/pmic-2026-12-02-death.txt`）：
+
+```
+16:03:09 P 4445 226 2.39
+16:03:09 P 3991 239 2.39      ← 100 ms 内塌 454 mV，之后串口静默
+```
+
+**电流没 spike（239 mA），是输入轨自己塌了**，AXP209 输入超出工作范围就整体关机 —— 这正好
+解释"是关机而不是重启""必须重插电源""串口什么都没有了"。
+
+### 结论与教训
+
+* **不是 uhttpd/LuCI/驱动的错**。uhttpd 只是排到最后的那个加压者：空闲只剩 4.44 V，
+  余量 200–400 mV，任何更陡的边沿（射频扫描、固件下载、Radio 上电）都会推过临界点。
+  之前"死亡集中在开机 17–40 s"也是同一件事——那正是 USB 网卡下固件/射频上电的窗口。
+* **判别看"最后有没有话说"**：内核死了会有 oops 或 watchdog；PMIC 关机会让日志停在半行、
+  或停在最后一个电压采样上。
+* **别用"一般性压力测试"给电源脱罪**。TLS+CPU+吞吐全跑一遍没死，不代表供电没问题；
+  要看的是**电压绝对值**——空闲 4.44 V 本身就是病，压不压得死只取决于边沿有多陡。
+* **免费仪表值得先找**：PMIC、GPU、网卡常有 ADC，只是缺一个 `insmod`。有数字在手，
+  一晚上就能把"软件 vs 电气"钉死，而不是继续怀疑脚本。
