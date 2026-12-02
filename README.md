@@ -405,3 +405,9 @@ fake-IP（198.18.0.0/15）说明有透明代理，它普遍**不响应外网 ICM
     ——实测有一次 ADC 只读到 4.48 V 却整机断电，因为塌陷快于 50 ms 采样间隔。
 31. `aic8800_fdrv.ko` **没有任何模块参数**（`modinfo | grep -c ^parm` = 0），所以 AIC 侧没有功率旋钮；
     `iw phy set txpower` 能执行但读不回来。`iw phy X get txpower` 这条命令根本不存在（会打整页 usage）。
+32. **遥测通道要选断电也不丢数据的方向**：写板上文件（硬断电页缓存全没）、UDP 推主机（工作站防火墙挡外部入站）
+    都不行。最终方案：**板子起一个 TCP 服务把样本当流吐出来，主机连上去收**（出站不受限），
+    而且"连接断开"本身就是最硬的黑屏标记。见 `tools/pmic-stream.py` + `tools/pmic-collect.py`。
+    注意 TCP 要开 `TCP_NODELAY`，否则攒包就把时间分辨率攒没了。
+33. **pkill -f 会反噬**：`pkill -f xxx.py` 匹配的是整条 cmdline，而我这一整串命令本身就是父 shell 的
+    cmdline、里面就带着 `xxx.py` —— 自杀（rc=143）。要么用 pidfile，要么按 `ps` 字段精确挑。
