@@ -1,0 +1,62 @@
+#!/bin/sh /etc/rc.common
+# /etc/init.d/sun4ilinein —— 开机恢复 Allwinner A10 codec 的 line-in 采集通路
+#
+# 为什么需要它：kmod 包装上后 /etc/modules.d/65-sound-soc-sunxi 会让**模块**自启，
+# 但 **混音器寄存器不保持** —— `Line Playback Switch` 每次开机都是 off，
+# 现象就是"声卡在、录出来全零"。
+#
+# 依赖：kmod-sound-soc-sunxi、alsa-utils（amixer）；配置见 /etc/linein.conf
+START=98
+STOP=10
+
+CONF=/etc/linein.conf
+LINE_ENABLE=1
+LINE_BOOST=4          # 0..7，对应 -12 dB .. +9 dB（步进 3 dB）
+LINE_VOLUME=1         # 0..1，对应 -1.5 dB / 0 dB
+
+[ -f "$CONF" ] && . "$CONF"
+
+find_card() {
+	# 按声卡 id 找，不要写死 -c0：以后插一个 USB 声卡，序号就变了。
+	# 注意 /proc/asound 下是 **card0** 而不是 0（上一版写 [0-9]* 直接没匹配到）；
+	# 匹配到就把 **id** 返回，amixer -c 既收序号也收 id，收 id 最不容易错。
+	local d
+	for d in /proc/asound/card*; do
+		[ -f "$d/id" ] || continue
+		[ "$(cat "$d/id" 2>/dev/null)" = "sun4icodec" ] && { cat "$d/id"; return 0; }
+	done
+	return 1
+}
+
+start() {
+	local card tries=0 onoff=on
+
+	[ "$LINE_ENABLE" = 1 ] || { echo "linein: 配置里已禁用（LINE_ENABLE=$LINE_ENABLE）"; return 0; }
+
+	# 模块加载比 init 慢的话等一等，最多 20 s
+	while [ "$tries" -lt 20 ]; do
+		card=$(find_card) && break
+		sleep 1
+		tries=$((tries + 1))
+	done
+	if [ -z "$card" ]; then
+		echo "linein: 没找到 sun4i-codec 声卡（模块没加载？），跳过"
+		return 0
+	fi
+
+	amixer -c "$card" cset name='Line Playback Switch' "$onoff" >/dev/null 2>&1 ||
+		echo "linein: 打开通路失败"
+	amixer -c "$card" cset name='Line Boost Volume' "$LINE_BOOST" >/dev/null 2>&1
+	amixer -c "$card" cset name='Line Playback Volume' "$LINE_VOLUME" >/dev/null 2>&1
+	echo "linein: card=$card 通路=on boost=$LINE_BOOST vol=$LINE_VOLUME"
+	logger -t linein "line-in 已启用 card=$card boost=$LINE_BOOST vol=$LINE_VOLUME"
+	return 0
+}
+
+stop() {
+	local card
+	card=$(find_card) || return 0
+	amixer -c "$card" cset name='Line Playback Switch' off >/dev/null 2>&1
+	echo "linein: 通路已关"
+	return 0
+}

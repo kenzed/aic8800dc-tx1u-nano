@@ -411,3 +411,20 @@ fake-IP（198.18.0.0/15）说明有透明代理，它普遍**不响应外网 ICM
     注意 TCP 要开 `TCP_NODELAY`，否则攒包就把时间分辨率攒没了。
 33. **pkill -f 会反噬**：`pkill -f xxx.py` 匹配的是整条 cmdline，而我这一整串命令本身就是父 shell 的
     cmdline、里面就带着 `xxx.py` —— 自杀（rc=143）。要么用 pidfile，要么按 `ps` 字段精确挑。
+
+## 板载 line-in（Allwinner A10 codec）
+
+```sh
+apk add kmod-sound-soc-sunxi alsa-utils      # 版本必须等于 uname -r
+/etc/init.d/sun4ilinein enable && /etc/init.d/sun4ilinein start
+arecord -D hw:0,0 -f S16_LE -r 48000 -c 2 -d 5 /tmp/x.wav
+```
+
+- **不用改设备树**：`/proc/device-tree/soc/codec@1c22c00` 本来就是 `status="okay"`，只是驱动没装。
+- **模块会自启，混音器不会**：`/etc/modules.d/65-sound-soc-sunxi` 由 kmod 包写入，
+  但 `Line Playback Switch` 每次开机都是 `off` —— 表现是"声卡在、录出来全零"。
+  所以有 `scripts/sun4ilinein.init` + `etc/linein.conf`（boost 0–7 = −12…+9 dB）。
+- 找声卡用 **id**（`amixer -c sun4icodec`），别写 `-c0`；注意 `/proc/asound` 下目录名是 `card0`
+  而不是 `0`（上一版 `find` 用 `[0-9]*` 因此"声卡不存在"，实测踩到）。
+- 用 `find -L /proc/device-tree` —— `/proc/device-tree` 是符号链接，`find` 默认不跟随，
+  否则会得出"设备树里没有 codec"的错误结论。
