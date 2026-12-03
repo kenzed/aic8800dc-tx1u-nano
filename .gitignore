@@ -15,3 +15,5 @@ fw/*.txt
 .DS_Store
 tags
 compile_commands.json
+__pycache__/
+*.pyc
