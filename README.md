@@ -453,7 +453,7 @@ arecord -D hw:0,0 -f S16_LE -r 48000 -c 2 -d 5 /tmp/x.wav
 |---|---|
 | `scripts/fm-http.py` | `rtl_fm → ffmpeg(libmp3lame) → chunked HTTP`，带看门狗、静音顶替、`/health`、`reap_strays()` 设备独占、默认拒绝被 `curl` 接管 |
 | `scripts/fm-http.init`、`scripts/pmic-stream.init` | 板上 procd 常驻（`respawn 3600 5 0`；配置 `/etc/fm-http.conf`、`/etc/pmic-stream.conf`）|
-| `tools/cast/*.js` | Cast 侧：`cast-play`（LOAD + 恢复音量）、`cast-keep`（**按 `currentTime` 进度判死活**）、`cast-vol`、`cast-cmd`、`cast-poll` |
+| `tools/cast/*.js` | Cast 侧：`cast-play`（LOAD + 恢复音量）、`cast-keep`（**按 `currentTime` 进度判死活** + 换 IP 后自动发现）、`cast-vol`、`cast-cmd`、`cast-poll`、`cast-reboot` |
 | `tools/systemd/*.service` | 主机侧 user unit；配 `loginctl enable-linger` 后**不登录也开机起** |
 
 验收（都是实测）：`kill -9` 任一进程 → 6 s 复活；**真断电 240 s → 约 5 分钟全链路自愈，零人工**。

@@ -173,3 +173,40 @@ node tools/cast/cast-play.js http://<board>:8080/fm.mp3 audio/mpeg <speaker-ip> 
 `-f 99.8M -M wbfm -s 170k -r 48000 -g 38 -F 4 -E dc -A short -`
 ——`wbfm` 已含去加重，**不要再加 `-E deemp`**；`-A short` 是为了不把立体声 DSB 混进可听带；
 `-F 4` 是整数比重采样，修的是立体声导频混叠的根。
+
+## 音箱重启 / 换了 IP 会怎样（实测）
+
+先说结论：**音箱自己不会重连**——Cast 会话在接收端进程里，重启即消失，Google 不会恢复上次播放。
+恢复完全靠 keeper。实测时间线（手动拔电重启 Home Mini）：
+
+| 时刻 | 事件 |
+|---|---|
+| +0 s | 拔电 |
+| +12 s | keeper「无响应 #1」 |
+| +35 s | 音箱 TCP 8009 重新 OPEN（开机完成）|
+| +56 s | keeper「判定死亡 → 重新 LOAD」 |
+| +59 s | `✓ LOAD 成功` + `✓ 音量 = 30%`（`vol.conf` 自动生效）|
+| +100 s | `PLAYING +13.0s/20s`，之后稳定 `+20.1 s/20 s` |
+
+**约 60~100 秒自愈。**
+
+### 三个附带发现
+
+1. **`REBOOT` 走不通**：`urn:x-cast:com.google.cast.device` 这条通道在这台 Home Mini 上
+   **一条消息都不回**（`GET_STATUS`、带 `CONNECT` 的正规姿势都试过，收到消息数 0），
+   发 `{"type":"REBOOT"}` 是空操作，播放全程不受影响。要重启只能拔电。
+   （`cast-reboot.js` 留着：它会先把这个事实打出来。）
+2. **组播 mDNS 在这个网络上收不到应答** —— `mdns-cast.py` 返回 rc=1，**音箱醒着也一样**
+   （典型原因：AP 组播隔离 / IGMP snooping 没放行 5353）。
+   可靠原语是**扫 /24 的 TCP 8009**：本机实测 **2 s** 定位到设备。
+   所以 keeper 的发现兜底是「mDNS 先试 → 失败就扫 8009」，并且**用网卡地址确认是同一台**，
+   绝不"局域网里随便一台 Chromecast 就往上 LOAD"。
+   实测（把 keeper 故意指向死地址 `192.168.5.199`）：30 s 后
+   `⚠ 音箱地址变了 …→ 192.168.5.246（MAC 30:fd:38:67:d3:52，经 扫描 TCP 8009），切过去`。
+3. **`ip -neigh show <ip>` 会被 iproute2 6.19 拒**（`Option "-neigh" is unknown`）。
+   这个 bug 让 MAC 校验静默拿到 `null`，于是**把正确的那台也判掉**，兜底看似存在实则空转。
+   用空格式 `ip neigh show <ip>`，再拿 `arp -n <ip>` 兜底。
+
+> 仍然建议在路由器上给音箱做 **DHCP 保留**（本机 MAC `30:fd:38:67:d3:52`）。
+> 发现兜底是保险，不是替代品——本次重启后 DHCP 恰好还回同一个地址，
+> 那是运气好，不是机制保证。
