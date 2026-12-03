@@ -1,0 +1,47 @@
+#!/bin/sh /etc/rc.common
+# cast-push — 板上的 Cast sender：让音箱自己拉本机 FM 流，**不需要任何主机**
+#
+# 为什么需要：Cast 必须有 sender 发 LAUNCH + LOAD，音箱不会自己想起 URL。
+# 以前这一步在主机上（cast-keep.js），主机一关，板子能自起、音频链路也通，
+# 但没人发 LOAD，音箱就一直空闲。本服务把这一步搬到板上（纯 Python，
+# 板上没有 node，仓库里也没有 nodejs 包）。
+#
+# ⚠ 全局域网只能有**一个** sender：两个 sender 会互相打断会话（LOAD 会重置会话）。
+#   用这个服务之前，先把主机上的 cast-keep 停掉并 disable。
+START=96
+STOP=10
+USE_PROCD=1
+
+CONF=/etc/cast-push.conf
+[ -f "$CONF" ] && . "$CONF"
+
+SCRIPT=${SCRIPT:-/root/castpush.py}
+LOG=${LOG:-/root/cast-push.log}
+CAST_VOL=${CAST_VOL:-0.3}
+CAST_POLL=${CAST_POLL:-20}
+CAST_GRACE=${CAST_GRACE:-90}
+CAST_MAC=${CAST_MAC:-}
+CAST_HOST=${CAST_HOST:-}
+CAST_URL=${CAST_URL:-}
+CAST_HTTP_PORT=${CAST_HTTP_PORT:-8080}
+CAST_HTTP_PATH=${CAST_HTTP_PATH:-/fm.mp3}
+
+start_service() {
+	[ -f "$SCRIPT" ] || { echo "cast-push: 找不到 $SCRIPT" >&2; return 1; }
+
+	procd_open_instance cast-push
+	# 同 fm-http：procd 的 stdout 只支持 syslog，要落文件就 sh -c + exec
+	# （exec 让 python 顶替 sh 的 pid，procd 追的是真进程）
+	procd_set_param command /bin/sh -c \
+		"CAST_VOL=$CAST_VOL CAST_POLL=$CAST_POLL CAST_GRACE=$CAST_GRACE \
+CAST_MAC='$CAST_MAC' CAST_HOST='$CAST_HOST' CAST_URL='$CAST_URL' \
+CAST_HTTP_PORT=$CAST_HTTP_PORT CAST_HTTP_PATH='$CAST_HTTP_PATH' \
+exec python3 $SCRIPT >> $LOG 2>&1"
+	procd_set_param respawn 3600 5 0
+	procd_set_param term_timeout 5
+	procd_close_instance
+}
+
+service_started() {
+	echo "cast-push: sender 起来了（音量 $CAST_VOL，音箱=${CAST_HOST:-自动发现}）" | logger -t cast-push
+}

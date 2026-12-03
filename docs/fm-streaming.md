@@ -210,3 +210,52 @@ node tools/cast/cast-play.js http://<board>:8080/fm.mp3 audio/mpeg <speaker-ip> 
 > 仍然建议在路由器上给音箱做 **DHCP 保留**（本机 MAC `30:fd:38:67:d3:52`）。
 > 发现兜底是保险，不是替代品——本次重启后 DHCP 恰好还回同一个地址，
 > 那是运气好，不是机制保证。
+
+## 没有主机也能开播：板上的 Cast sender（`castpush.py`）
+
+主机版 keeper 有个结构性缺陷：**发起串流那一步在主机上**。主机一关，板子能自起、
+音频链路也通（音箱是直连板子 `:8080` 拉流的），但**没人发 LAUNCH/LOAD**，音箱就闲着。
+板子上又装不了 Node（无 node、仓库里也没有 nodejs 包），所以用 Python 直接实现 sender。
+
+### 线上协议（权威来源：castv2 的 `cast_channel.proto`，不是猜的）
+
+```
+CastMessage { 1 protocol_version:varint=0, 2 source_id:str, 3 destination_id:str,
+              4 namespace:str, 5 payload_type:varint(0=STRING), 6 payload_utf8:str }
+帧 = 4 字节大端长度 + protobuf        （TLS，自签证书不校验）
+```
+
+握手序列：`CONNECT`(tp.connection → `receiver-0`) → `GET_STATUS`/`LAUNCH`(receiver → `CC1AD845`)
+→ **`CONNECT`(tp.connection → app 的 `transportId`)** → `LOAD`(media → `transportId`,
+`autoplay:true`) → `SET_VOLUME`(receiver)。
+
+### 三个只有实测才能发现的坑
+
+1. **心跳必须当场回。** 接收端在 `urn:x-cast:com.google.cast.tp.heartbeat` 上随时发 PING，
+   不回就在 **~10~30 s** 内单方面关掉 TLS。最初"只在轮询空里读一下"的实现，
+   症状是 CONNECT 后 11 s `ConnectionError`、或 LOAD 后 30 s `BrokenPipeError`，
+   看起来都像 protobuf 编码写错（逐字节对过才排除）。正解是**后台读线程**，
+   读到 PING 立刻回 PONG，上层只从队列取消息。
+2. **媒体通道要单独 CONNECT。** 只对 `receiver-0` 发过 CONNECT 就往 `transportId` 发 LOAD，
+   接收端回 `{"type":"CLOSE"}` 然后不办事。
+3. **回复形状不统一**：`MEDIA_STATUS` 的 `status` 是**数组**，`MEDIA_SESSION_STATUS` 的是对象；
+   而且 `wait_reply` 必须**按时间窗**等，不能按消息条数——链路上杂着状态广播，
+   按条数会把"本来正常的会话"误判成"无响应"从而自杀。
+
+存活判据与主机版一致：**只看 `currentTime` 有没有推进**，并且 LOAD 后给 **90 s 宽限**
+（从零开始缓冲一段直播 MP3 实测要 20~75 s，把这段当卡死就会自己打断自己）。
+
+### 部署与约束
+
+```sh
+scp scripts/castpush.py board:/root/
+scp scripts/cast-push.init board:/etc/init.d/cast-push
+ssh board '/etc/init.d/cast-push enable && /etc/init.d/cast-push start'
+```
+
+* **全网只能有一个 sender**（LOAD 会重置会话）。启用板上的之前，
+  务必 `systemctl --user disable --now cast-keep.service`。
+* URL 不能用 `127.0.0.1`：音箱要从 LAN 拉，所以 sender 会用 `local_ip()` 动态拼
+  `http://<本机>:8080/fm.mp3`。
+* 音箱地址留空即自动发现（扫 /24 的 TCP 8009 + 核对 MAC），本机实测 **4 s**。
+* 实测：`kill -9` → procd **6 s** 复活 → 4 s 发现 → LOAD → 播放；CPU 占用 **≈ 0%**。

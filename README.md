@@ -447,6 +447,9 @@ arecord -D hw:0,0 -f S16_LE -r 48000 -c 2 -d 5 /tmp/x.wav
   `q.put()` 无超时留下抱设备的孤儿、**写空 chunk 等于宣告 chunked 流结束**、
   以及一个写死 1800 s 的"时间副本"（每 30 分钟自杀一次）。都不是供电。
 
+> ⚠ **全网只能有一个 Cast sender**：`LOAD` 会重置会话，两个 sender 必然互相打断。
+> 用板上的 `cast-push` 之前，先 `systemctl --user disable --now cast-keep.service`。
+
 新增文件：
 
 | 文件 | 作用 |
@@ -455,5 +458,6 @@ arecord -D hw:0,0 -f S16_LE -r 48000 -c 2 -d 5 /tmp/x.wav
 | `scripts/fm-http.init`、`scripts/pmic-stream.init` | 板上 procd 常驻（`respawn 3600 5 0`；配置 `/etc/fm-http.conf`、`/etc/pmic-stream.conf`）|
 | `tools/cast/*.js` | Cast 侧：`cast-play`（LOAD + 恢复音量）、`cast-keep`（**按 `currentTime` 进度判死活** + 换 IP 后自动发现）、`cast-vol`、`cast-cmd`、`cast-poll`、`cast-reboot` |
 | `tools/systemd/*.service` | 主机侧 user unit；配 `loginctl enable-linger` 后**不登录也开机起** |
+| `scripts/castpush.py`、`scripts/cast-push.init` | **板上纯 Python sender**：主机可以完全下线（协议手写，见 `docs/fm-streaming.md`）|
 
 验收（都是实测）：`kill -9` 任一进程 → 6 s 复活；**真断电 240 s → 约 5 分钟全链路自愈，零人工**。
