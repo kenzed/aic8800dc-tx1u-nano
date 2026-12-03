@@ -8,7 +8,7 @@
 #
 # ⚠ 全局域网只能有**一个** sender：两个 sender 会互相打断会话（LOAD 会重置会话）。
 #   用这个服务之前，先把主机上的 cast-keep 停掉并 disable。
-START=96
+START=99   # 放在 fm-http(S98) 之后：sender 要等源先起来
 STOP=10
 USE_PROCD=1
 

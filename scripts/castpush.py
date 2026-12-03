@@ -385,15 +385,22 @@ def poll_media(c, transport, msid):
     return None, None, msid
 
 
-def main():
-    url = CAST_URL
-    if not url:
+def resolve_url():
+    """开机时 WiFi/DHCP 常常还没起来（本服务在 S9x 阶段），所以**必须重试，不能退出**。
+    之前写成 `return 1` 还自称"30 s 后重试"，等于靠 procd respawn 兜底——
+    一旦 respawn 配额用完就真的没人发 LOAD 了。"""
+    while True:
+        if CAST_URL:
+            return CAST_URL
         ip = local_ip()
-        if not ip:
-            log('拿不到本机 LAN 地址，30 s 后重试')
-            time.sleep(30)
-            return 1
-        url = f'http://{ip}:{PORT_HTTP}{PATH_HTTP}'
+        if ip:
+            return f'http://{ip}:{PORT_HTTP}{PATH_HTTP}'
+        log('还没有 LAN 地址（网络没起来？），15 s 后重试')
+        time.sleep(15)
+
+
+def main():
+    url = resolve_url()
     host = CAST_HOST
     log(f'castpush 启动：url={url} 目标={"自动发现" if not host else host} '
         f'音量={VOL:.0%} 轮询={POLL}s 卡死阈值={STUCK_N} 轮')
@@ -446,6 +453,7 @@ def main():
             if c:
                 c.close()
             c, host, stuck = None, CAST_HOST, 0
+            url = resolve_url()      # 接口重连可能换了地址，URL 要跟着重算
             time.sleep(5)
         time.sleep(POLL)
     return 0
