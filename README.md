@@ -428,3 +428,32 @@ arecord -D hw:0,0 -f S16_LE -r 48000 -c 2 -d 5 /tmp/x.wav
   而不是 `0`（上一版 `find` 用 `[0-9]*` 因此"声卡不存在"，实测踩到）。
 - 用 `find -L /proc/device-tree` —— `/proc/device-tree` 是符号链接，`find` 默认不跟随，
   否则会得出"设备树里没有 codec"的错误结论。
+
+## FM 直播链路（RTL-SDR → MP3 → Google Home）
+
+同一块板子顺手干的另一件事：把 RTL2832U 收到的一段调频广播解调、编码，用 Chromecast
+推到 Google Home Mini。完整说明与全部踩坑见 **[`docs/fm-streaming.md`](docs/fm-streaming.md)**，
+这里只留最值钱的三条：
+
+* **768 kbps 裸 PCM 推不动，不是带宽问题。** Home Mini 在 2.4 GHz 按 beacon 休眠，
+  裸 PCM 时接收缓冲撑不过一个睡眠周期（实测 40 s 墙钟里 `currentTime` 只走 11 s，
+  反复 `PLAYING↔BUFFERING`）。板上转成 128 kbps CBR MP3 后 60 s 内零次 BUFFERING。
+  排除法证据（`tx retries=0`、CPU、电压、USB 事件）都在文档里。
+* **`-compression_level` 语义是反的。** FFmpeg 把它直接传给 `lame_set_quality()`：
+  **0 = 最慢最高质，9 = 最快最低质**。这块板**只有一个核在线**
+  （`/sys/devices/system/cpu/online` = `0`），整条链本来把单核吃到 ~90%；
+  独占实测 level 9 → 编码占 24%（不传 ≈ 38%），`idle` 从 7% 回到 20%。
+* **"流停了"几乎全是自家代码。** 四个真 bug：`BufferedReader.read()` 阻塞把看门狗整条打死、
+  `q.put()` 无超时留下抱设备的孤儿、**写空 chunk 等于宣告 chunked 流结束**、
+  以及一个写死 1800 s 的"时间副本"（每 30 分钟自杀一次）。都不是供电。
+
+新增文件：
+
+| 文件 | 作用 |
+|---|---|
+| `scripts/fm-http.py` | `rtl_fm → ffmpeg(libmp3lame) → chunked HTTP`，带看门狗、静音顶替、`/health`、`reap_strays()` 设备独占、默认拒绝被 `curl` 接管 |
+| `scripts/fm-http.init`、`scripts/pmic-stream.init` | 板上 procd 常驻（`respawn 3600 5 0`；配置 `/etc/fm-http.conf`、`/etc/pmic-stream.conf`）|
+| `tools/cast/*.js` | Cast 侧：`cast-play`（LOAD + 恢复音量）、`cast-keep`（**按 `currentTime` 进度判死活**）、`cast-vol`、`cast-cmd`、`cast-poll` |
+| `tools/systemd/*.service` | 主机侧 user unit；配 `loginctl enable-linger` 后**不登录也开机起** |
+
+验收（都是实测）：`kill -9` 任一进程 → 6 s 复活；**真断电 240 s → 约 5 分钟全链路自愈，零人工**。

@@ -1,0 +1,175 @@
+# FM 直播链路：RTL-SDR → MP3 → Google Home
+
+把 RTL2832U 收到的一段调频广播，在板子上解调、编码，用 Chromecast 推到 Google Home Mini。
+链路能跑只是及格线，这篇记的是**让它稳住的那一半**——全是实测和踩坑。
+
+## 链路拓扑（实测，非示意）
+
+```
+FM 电波
+  └─① RTL2838UHIDIR (0bda:2838)   R820T + RTL2832U，USB HS，bMaxPower 500mA
+       └─② EHCI 1c14000.usb → usb1/1-1
+            └─③ 板上管道：rtl_fm → ffmpeg(libmp3lame 128k) → fm-http.py :8080 (chunked)
+                 └─④ USB WiFi 上联 phy*-sta0（本平台 RTL8188EU 0bda:8176，在 1c1c000.usb/usb4）
+                      └─⑤ AP（STA↔STA 桥转发，板子和音箱都挂在它下面）
+                           └─⑥ Google Home Mini：HTTP 拉流播放
+旁路：板子 pmic-stream.py :8077 ── TCP ──→ 主机 pmic-collect.py（20 Hz 遥测）
+旁路：主机 ── Cast :8009 ──→ 音箱（只有控制，**音频不经主机**）
+```
+
+监控只读 `GET /health`。**不要顺手 `curl …/fm.mp3`**——见下面"接管"那条。
+
+## 为什么必须转 MP3（不是为了省带宽）
+
+裸 PCM 是 48 kHz × 16 bit = **768 kbps**。Home Mini 在 2.4 GHz 上按 beacon 间歇休眠，
+TCP 本身就一阵一阵；768 kbps 时接收缓冲撑不过一个睡眠周期，于是播放器反复
+`PLAYING ↔ BUFFERING`，实测 **40 秒墙钟里 `currentTime` 只走 11 秒**。
+
+用排除法定位的，当时的证据：
+
+| 假设 | 证据 | 结论 |
+|---|---|---|
+| 丢包 | `tx retries: 0`、`tx failed: 0`、主机→音箱 `mdev 5.6 ms` 0% 丢包 | 否 |
+| CPU | 当时 77% idle | 否 |
+| SDR 掉线 | `silence=0 restarts=0`，无 USB 事件 | 否 |
+| 供电 | 同窗口电压 min 5.08 V | 否 |
+| **码率 × 射频休眠** | 降到 128 kbps 后 60 s 内 **零次 BUFFERING**，`currentTime` 与墙钟 1:1 | **是** |
+
+> 降码率的真正作用是让缓冲能跨过射频睡眠间隙，不是"省流量"。
+
+## `-compression_level` 的语义陷阱
+
+FFmpeg 的这个参数**直接传给 `lame_set_quality()`**，所以 **0 = 最高音质最慢，9 = 最快音质最低**，
+和字面直觉相反。想省 CPU 要的是 **9**，不是 0。
+
+独占实测（54.2 s 真实节目素材，板上单核）：
+
+| `-compression_level` | 编码耗时 | 单核占用 |
+|---|---|---|
+| 9（本仓库默认） | 13 s | ~24% |
+| 6 | 16 s | ~29% |
+| 4 | 18 s | ~33% |
+| 不传（≈2） | 20.6 s | ~38% |
+
+**这块板只有一个核在线**：`cat /sys/devices/system/cpu/online` → `0`。所以整条链
+本来就把单核吃到 ~90%，`idle` 只剩 7%；用 level 9 之后升到 ~20%。
+想换回音质：`LAME_LEVEL=2`（见 `/etc/fm-http.conf`）重启即可。
+
+测这个数踩了四个坑，都值得记：
+
+1. **ash 的 `time` 在管道/命令替换里给出的数是假的**（实测报 0.06 s 编完 54 s 素材）。
+   改用 `cut -d. -f1 /proc/uptime` 前后相减。
+2. **mp3 muxer 不能写 `/dev/null`**（需要可 seek），会直接 `Error opening output file` 退出。
+3. **ffmpeg 遇到已存在的输出文件会 `[y/N]` 交互然后退出**，批处理必须 `-y`。
+4. **有直播负载在跑时基准数会被污染**（测出 level 9 比 level 2 快）。必须先停服务独占测量。
+
+## OpenWrt 的 `lame` 不认 `--raw` / `--ignore-length`
+
+`apk add lame` 装的 3.100 里这两个选项**根本不存在**（`--help` 查不到），喂裸 PCM 无路可走。
+两条可行路：
+
+* 用板上已有的 `ffmpeg 6.1.4 + libmp3lame`（本仓库采用，不用造假头）；
+* 或者给 stdin 前面拼一个 44 字节 WAV 头再喂 lame（也验证过可通，1 s 素材 → 16896 B MP3）。
+
+## 让流"停下来"的四个真 bug（一个都不是供电）
+
+症状都是"声音没了"，全都出在我们自己代码里：
+
+1. **`BufferedReader.read(n)` 阻塞** —— `p.stdout.read(4096)` 会一直等到凑满 4096 字节。
+   `rtl_fm` 一旦停写，生产者线程就卡在 `read` 里，`select` 的超时和整个看门狗**全部失效**
+   （现象：流死了 24 s 而 `restarts` 一动不动）。改 `os.read(fd, 65536)`。
+2. **`q.put()` 没有超时** —— 客户端卡在 BUFFERING 停止读取时，64 格队列填满，生产者永久阻塞在
+   `put`，看不见 `stop`、走不到 `finally`，它那份 `rtl_fm` 就成了**抱着设备的孤儿**，
+   后来者一律 `No supported devices found` / `usb_claim_interface error -6`。
+   改成 `q.put(d, timeout=0.5)` 循环并检查 `stop`。
+3. **写空 chunk = chunked 的"流结束"** —— 静音块生成为空时写出 `0\r\n\r\n`，音箱把它当成
+   零长度内容，直接 `Load failed`。现在静音**必须是合法编码帧**，写侧再加 `if not d: continue` 兜底。
+4. **时间副本自杀** —— 写循环里写死 `while time.time() - t0 < 1800`（注释还写着"上限 1 小时"），
+   于是**每 30 分钟主动关流一次**，音箱看到 EOF 就停在 BUFFERING 不再自愈。
+   现在 `FM_MAXSEC`，默认 43200 s。健康度由看门狗 + 写超时 + 静音填充负责，不需要靠时间副本探死。
+
+另外两处防御：
+
+* **优雅停进程**：`stop_fm()` 先 TERM、轮询、再 KILL。实测对 `rtl_fm` 发 SIGTERM 也可能把
+  RTL2838 锁死在总线上（`dmesg` 立刻 `USB disconnect`，20~50 s 才回来，有时不回来）。
+* **`reap_strays()`**：起管道前按 `/proc/<pid>/cmdline` 的 `argv[0]` basename 精确清理
+  （`rtl_fm` 直接清；`ffmpeg` 只清 `PPid==1` 的孤儿）。**绝不用 `pkill -f`**——
+  子串匹配会误伤（本环境里父 shell 的 cmdline 包含命令全文，会杀掉祖先）。
+* **默认拒绝接管**：`GET /fm.mp3` 在已有客户端时返回 `503`，必须显式 `?takeover=1` 才抢流。
+  起因就是一次顺手 `curl` 拉素材，把在播的音箱流抢走后生产者又抢不到设备，音频当场死掉。
+
+## Cast / Google Home 侧的语义
+
+| 事实 | 后果 / 对策 |
+|---|---|
+| `LOAD` 不带 `{autoplay: true}` | 停在 `IDLE` 且一个 SYN 都不发，看起来像网络故障 |
+| chunked 是 "progressive file" | 缓冲抽干后**永远停在 BUFFERING，不自愈**，必须外部重新 LOAD |
+| **唯一可信的判据是 `currentTime` 有没有推进** | 只看状态名两次都错：把 BUFFERING 当错 → LOAD 风暴；把它当对 → 冻死的 BUFFERING 没人救 |
+| **LOAD 不保留音量** | 每次重新 LOAD 音量都可能回 100% → `cast-play.js --vol` / `vol.conf` |
+| media status 里的 `volume` 恒为 1 | 音量要读/写 receiver controller（`cast-vol.js`），别拿 status 里的核对 |
+| 两个 keeper 同时跑 | 必然互相打断会话（LOAD 会重置会话）。单实例锁要覆盖**跨会话残留进程**，不只是自己的 pidfile——一台残留的 keeper 反复 LOAD 死地址，足以让人得出"音箱坏了"的错误结论 |
+| 参数按位置解析 | 曾把轮询间隔 `"15"` 当成 URL，每 10 s LOAD 一次空气，把会话反复摧毁。**按内容形状解析**（`^http` / `^audio/` / IP / 纯数字 / `LIVE`） |
+
+## 常驻（这套的正解）
+
+手起的进程撑不过"没人看着"这一关。现在：
+
+* **板子**：procd init —— `scripts/fm-http.init`（`S98`）、`scripts/pmic-stream.init`（`S97`），
+  `respawn 3600 5 0`。配置在 `/etc/fm-http.conf`、`/etc/pmic-stream.conf`。
+  procd 的 `stdout/stderr` 参数**只支持 syslog（布尔）**，要落文件就
+  `procd_set_param command /bin/sh -c "… exec python3 … >> $LOG 2>&1"`（`exec` 让 python 顶替
+  sh 的 pid，procd 追的仍是真进程）。
+* **主机**：systemd **user** unit（`tools/systemd/`）+ `loginctl enable-linger $USER`，
+  这样**不登录也会开机起**。`pmic-collect` 直接跑 `.py`（内部已有重连循环），
+  不要再套 shell 监督循环——双层监督会造成两个采集端抢同一个日志文件。
+
+实测结果：
+
+| 手法 | 恢复 |
+|---|---|
+| `kill -9` fm-http | procd **6 s** 复活；管道子进程因断裂自己收 SIGPIPE，无孤儿 |
+| `kill -9` pmic-stream | 6 s 复活 |
+| `kill -9` keeper | systemd **6 s** 复活 |
+| 会话冻死（源被杀） | keeper 按进度 4 轮判死 → 自动 LOAD → 音量自动回到 20% |
+| **真断电 240 s** | 上电约 45 s 后遥测自动重连，**约 5 分钟全链路自愈，零人工** |
+
+## 别信这些（都会把你带偏）
+
+* **接口名会变**：`phy0-sta0` / `phy1-sta0` 取决于冷启动时的枚举顺序。脚本别写死；
+  `iw dev phy1-sta0 link` 输出为空，很可能只是**名字不对**，不是掉线。
+* **冷启动后时钟未同步**：AXP209 没有 RTC 后备电池，断电重来后时间从默认值开始，
+  开机头几十秒的日志时间戳不可信。
+* **`grep -c pattern` 会把 grep 自己算进去**（曾据此误报"有个孤儿 ffmpeg"）。
+* **稳态 ≠ 扰动期**：遥测稳态 60 s 零缺口，扰动期（重启/重连）出现 2~6 s 缺口是正常的，别当成硬件问题。
+* **`S93phy-leds` 之类的出厂脚本**会按机型匹配去动 LED；同理，任何"关灯"操作都要检查
+  `/etc/led-off` 这类抑制标记，否则自动化会把用户的设置悄悄改回来。
+* **单一 ADC 读数不能当死亡阈值**（本项目历史结论，仍然有效）。
+
+## 部署
+
+```sh
+# 板子
+scp scripts/fm-http.py      board:/root/fm-http.py
+scp scripts/pmic-stream.py  board:/root/pmic-stream.py
+scp scripts/fm-http.init    board:/etc/init.d/fm-http
+scp scripts/pmic-stream.init board:/etc/init.d/pmic-stream
+ssh board 'chmod +x /etc/init.d/fm-http /etc/init.d/pmic-stream; \
+  printf "FREQ=99.8M\nGAIN=38\nPORT=8080\nFMT=mp3\nKBPS=128\nMAXSEC=43200\nLAME_LEVEL=9\nLOG=/root/fm-http.log\nSCRIPT=/root/fm-http.py\n" > /etc/fm-http.conf; \
+  /etc/init.d/fm-http enable && /etc/init.d/fm-http start; \
+  /etc/init.d/pmic-stream enable && /etc/init.d/pmic-stream start'
+
+# 主机（Node 侧 Cast 工具 + 遥测采集）
+cp tools/systemd/cast-keep.service tools/systemd/pmic-collect.service ~/.config/systemd/user/
+cp tools/cast/vol.conf.example ~/Projects/misc/cast/vol.conf   # 0..1，LOAD 后自动恢复音量
+systemctl --user daemon-reload
+loginctl enable-linger "$USER"
+systemctl --user enable --now cast-keep.service pmic-collect.service
+
+# 手工播一次（参数按内容形状识别，顺序随意）
+node tools/cast/cast-play.js http://<board>:8080/fm.mp3 audio/mpeg <speaker-ip> --vol 0.2
+```
+
+`known-good` 的 `rtl_fm` 参数（别再改）：
+`-f 99.8M -M wbfm -s 170k -r 48000 -g 38 -F 4 -E dc -A short -`
+——`wbfm` 已含去加重，**不要再加 `-E deemp`**；`-A short` 是为了不把立体声 DSB 混进可听带；
+`-F 4` 是整数比重采样，修的是立体声导频混叠的根。
