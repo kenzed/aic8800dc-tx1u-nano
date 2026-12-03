@@ -44,10 +44,12 @@ PORT = 8009
 POLL = int(os.environ.get('CAST_POLL', '20'))           # 秒
 STUCK_N = int(os.environ.get('CAST_STUCK_N', '2'))      # 连续几轮不推进算死
 STUCK_MIN = 5.0                                         # 一轮里至少涨 5 s 才算活
-# LOAD 后的宽限期：从 0 开始缓冲一段直播 MP3 实测要 20~40 s，
-# 这段时闯里 currentTime 儿乎不动是**正常**的，拿它判死就变成自己打断自己
-# （主机版曾经 LOAD 风暴，根子就是拿初始 BUFFERING 当故障）。CAST_GRACE 可调。
-GRACE = float(os.environ.get('CAST_GRACE', '90'))
+# “从没播起来”和“播过之后冻住”必须分开处理。音箱**冷启动后**首次缓冲一段
+# 直播 MP3 可以要 100 s 以上，用固定宽限判死就会变成 LOAD 循环：每次 LOAD 都把
+# currentTime 归零，于是永远等不到它涨起来（实测 Mini 重启后正是如此，连打 3 次）。
+# 规则：只要**从来没涨过**，就给它 START_MAX 这么久；一旦涨过（说明真播起来了），
+# 再用短的卡死判据快速抢救。
+START_MAX = float(os.environ.get('CAST_START_MAX', '300'))
 
 
 NS_CONN = 'urn:x-cast:com.google.cast.tp.connection'
@@ -406,7 +408,7 @@ def main():
         f'音量={VOL:.0%} 轮询={POLL}s 卡死阈值={STUCK_N} 轮')
     c, transport, msid = None, None, None
     last_ct, last_at, stuck = None, 0.0, 0
-    loaded_at = 0.0
+    loaded_at, ever_played = 0.0, False
     while True:
         try:
             if c is None:
@@ -420,7 +422,7 @@ def main():
                     log(f'发现音箱 {host}（MAC 已核对）')
                 c, transport, msid = start_stream(host, url)
                 last_ct, last_at, stuck = None, time.time(), 0
-                loaded_at = time.time()
+                loaded_at, ever_played = time.time(), False
                 continue
 
             now = time.time()
@@ -431,12 +433,20 @@ def main():
             adv = (ct - last_ct) if (last_ct is not None and ct is not None) else None
             dt = now - last_at
             last_ct, last_at = ct, now
-            if adv is not None and adv < STUCK_MIN and (now - loaded_at) > GRACE:
-                stuck += 1
+            extra = ''
+            if adv is not None and adv >= STUCK_MIN:
+                ever_played, stuck = True, 0
+            elif adv is not None:
+                if ever_played:
+                    stuck += 1                       # 播过之后冻住 → 快速抢救
+                    extra = f'卡住 {stuck}'
+                elif (now - loaded_at) > START_MAX:
+                    stuck = STUCK_N                  # 从来没播起来，且超过启动上限
+                    extra = f'{START_MAX:.0f}s 内从未播起来'
+                else:
+                    extra = f'首播等待 {now - loaded_at:.0f}/{START_MAX:.0f}s'
             else:
-                stuck = 0
-            grace_left = GRACE - (now - loaded_at)
-            extra = f'卡住 {stuck}' if stuck else (f'缓冲宽限 {grace_left:.0f}s' if grace_left > 0 else '')
+                extra = f'首播等待 {now - loaded_at:.0f}/{START_MAX:.0f}s'
             log(f'{state} t={ct if ct is not None else 0:.1f}s'
                 + (f' (+{adv:.1f}s/{dt:.0f}s)' if adv is not None else '')
                 + (f'  ← {extra}' if extra else ''))

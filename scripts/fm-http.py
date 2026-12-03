@@ -237,13 +237,17 @@ def producer(q, stop):
             src.stop()
             gap = time.time() - last
             if gap > MAX_SILENCE:
-                print(f'生产者 {gap:.0f}s 无数据，放弃（USB 树可能没回来）', flush=True)
+                print(f'生产者 {gap:.0s}s 无数据，放弃本级重试', flush=True)
                 reap_strays()                 # 放弃时更不能留孤儿，否则下次永远起不来
-                try:
-                    q.put(None, timeout=2.0)
-                except queue.Full:
-                    pass
-                return
+                # ⚠ 这里原本只是 return —— 生产者线程一死，服务就**永久只发静音**：
+                # 端口还开着、health 还回 ok、clients 还在、served 还在涨，从外面
+                # 看一切正常，音箱却永远 BUFFERING。实测被自己的 keeper 打中过：
+                # 连续 LOAD → 每个新连接各起一份管道 → 抢不到 tuner → 逐个放弃 →
+                # restarts 一路涨到 95，而进程表里一个 rtl_fm 都没有。
+                # 正解是让**进程**整体退出，交给 procd 拉一个干净实例：线程状态、
+                # 管道、各种标志全部归零，比在原地抢救可靠得多。
+                time.sleep(2)                 # 别变成 tight loop 白吃 CPU
+                os._exit(3)
             STATS['restarts'] += 1
             print(f'生产者无数据 {gap:.1f}s，重启管道，先用静音顶住', flush=True)
             d = SIL                                   # 约 0.5 s（mp3 时为合法 MP3 帧）
