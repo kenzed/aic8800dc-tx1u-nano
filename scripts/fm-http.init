@@ -1,0 +1,47 @@
+#!/bin/sh /etc/rc.common
+# fm-http — FM 直播源：rtl_fm → ffmpeg(libmp3lame) → chunked HTTP
+#
+# 为什么需要它：之前一直手起，凌晨那次会话死掉之后没人重启进程链，
+# 音箱冻在 BUFFERING 好几个钟头。常驻 + procd respawn 才是"没人也在"的正解。
+#
+# 配置：/etc/fm-http.conf（shell 变量，改完 /etc/init.d/fm-http restart）
+START=98
+STOP=10
+USE_PROCD=1
+
+CONF=/etc/fm-http.conf
+[ -f "$CONF" ] && . "$CONF"
+
+SCRIPT=${SCRIPT:-/root/fm-http.py}
+FREQ=${FREQ:-99.8M}
+GAIN=${GAIN:-38}
+PORT=${PORT:-8080}
+FMT=${FMT:-mp3}
+KBPS=${KBPS:-128}
+# FFmpeg 的 -compression_level：0=最慢最高质, 9=最快最低质（跟直觉相反）。
+# 本板只有一个核在线，默认取 9；详见 fm-http.py 里的实测表。
+LAME_LEVEL=${LAME_LEVEL:-9}
+MAXSEC=${MAXSEC:-43200}
+LOG=${LOG:-/root/fm-http.log}
+
+start_service() {
+	[ -f "$SCRIPT" ] || { echo "fm-http: 找不到 $SCRIPT" >&2; return 1; }
+	command -v python3 >/dev/null || { echo "fm-http: 缺 python3" >&2; return 1; }
+	command -v ffmpeg >/dev/null || echo "fm-http: 警告：缺 ffmpeg，mp3 模式起不来" >&2
+
+	procd_open_instance fm-http
+	# 为什么套一层 sh -c + exec：procd 的 stdout/stderr 参数只支持 syslog（布尔），
+	# 不支持落文件；exec 让 python 顶替 sh 的 pid，procd 追踪的仍是真进程，
+	# 而死因还能留在 $LOG 里看。
+	procd_set_param command /bin/sh -c \
+		"FM_MAXSEC=$MAXSEC LAME_LEVEL=$LAME_LEVEL exec python3 $SCRIPT $FREQ $GAIN $PORT $FMT $KBPS >> $LOG 2>&1"
+	# respawn <阈值秒> <间隔秒> <重试次数(0=无限)>：进程被杀/崩了自动拉起
+	procd_set_param respawn 3600 5 0
+	procd_set_param term_timeout 8
+	procd_set_param limits nofile="4096 4096"
+	procd_close_instance
+}
+
+service_started() {
+	echo "fm-http: http://<板子>:$PORT/fm.$FMT  ($FREQ 增益$GAIN ${KBPS}kbps)" | logger -t fm-http
+}

@@ -1,0 +1,17 @@
+[Unit]
+Description=FM → Google Home 会话守护（按 currentTime 进度判死活，卡死重新 LOAD）
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+# 用 ~/.config/systemd/user/ + `loginctl enable-linger $USER`，这样不登录也会开机起
+WorkingDirectory=%h/Projects/misc/cast
+# 只传轮询间隔。cast-keep 按“内容形状”识别参数——按位置传参曾把间隔 "15" 当成 URL，
+# 于是每 10 秒 LOAD 一次空气，把会话反复摧毁，还被误判成音箱硬件坏了。
+ExecStart=/usr/bin/node %h/Projects/misc/cast/cast-keep.js 20
+Restart=always
+RestartSec=5
+# 单实例另外由 cast-keep.js 内部 pidfile 兜底：两个 keeper 同时跑必然互相打断会话
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,45 @@
+#!/bin/sh /etc/rc.common
+# pmic-stream — 把 AXP209/SoC 遥测以 20 Hz 通过 TCP 推给主机采集端
+#
+# 注意（实测踩过）：这个服务是**单客户端**模型，旧连接留在 CLOSE_WAIT 会把
+# accept 循环卡住，后来者只能"连上→无数据→超时"。所以 stop 时要确认端口释放，
+# 采集端（主机）也要在链路断开时彻底退出重连，不要吊着半开连接。
+START=97
+STOP=10
+USE_PROCD=1
+
+CONF=/etc/pmic-stream.conf
+[ -f "$CONF" ] && . "$CONF"
+
+SCRIPT=${SCRIPT:-/root/pmic-stream.py}
+PORT=${PORT:-8077}
+HZ=${HZ:-20}
+LOG=${LOG:-/root/pmic-stream.log}
+
+start_service() {
+	[ -f "$SCRIPT" ] || { echo "pmic-stream: 找不到 $SCRIPT" >&2; return 1; }
+	# 需要 AXP209 的 IIO 节点。**用 /sys/bus/iio/devices 而不是 /sys/class/iio**：
+	# 本机上 class 目录是空的，设备只出现在 bus 下（iio:device0），
+	# 早先猜 adapter0 会误报“无 IIO”虚警。
+	IIO=${IIO:-/sys/bus/iio/devices/iio:device0}
+	# 开机时 S97 比 axp20x_adc 就绪还早（实测报“读不到”，但随后数据正常，
+	# 因为 pmic-stream.py 每轮重读会自愈）。这里只宨 10 s 等一下就不要再堵启动，
+	# 真没等到也只说“暂时”，不要把人说成“没有传感器”。
+	i=0
+	while [ ! -d "$IIO" ] && [ $i -lt 5 ]; do sleep 2; i=$((i+1)); done
+	if [ ! -d "$IIO" ]; then
+		echo "pmic-stream: $IIO 尚未出现（模块可稍后会到，采集端会自己恢复）" >&2
+	fi
+
+	procd_open_instance pmic-stream
+	procd_set_param command /bin/sh -c "exec python3 $SCRIPT $PORT $HZ >> $LOG 2>&1"
+	procd_set_param respawn 3600 5 0
+	procd_set_param term_timeout 5
+	procd_close_instance
+}
+
+stop_service() {
+	# 顺手清掉残留的采集连接，避免下次起来时 accept 被 CLOSE_WAIT 卡住
+	fuser -k "$PORT"/tcp 2>/dev/null
+	return 0
+}

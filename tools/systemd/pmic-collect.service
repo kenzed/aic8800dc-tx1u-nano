@@ -1,0 +1,17 @@
+[Unit]
+Description=板子 PMIC 遥测采集（TCP 20Hz → pmic-net.log）
+After=network-online.target
+
+[Service]
+WorkingDirectory=%h/Projects/misc
+Environment=PMIC_HOST=192.168.5.227
+# 直接跑 .py：它内部已有 0.5 s 重连循环，外层只由 systemd 管“进程死了”这一层。
+# 不要再套 shell 监督循环——双层监督曾造成两个采集端抢同一个日志文件。
+ExecStart=/usr/bin/python3 %h/Projects/misc/tools/pmic-collect.py
+StandardOutput=append:%h/Projects/misc/pmic-net.log
+StandardError=append:%h/Projects/misc/pmic-collect.err
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=default.target
